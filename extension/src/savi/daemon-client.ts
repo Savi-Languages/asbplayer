@@ -26,12 +26,8 @@
 // serves no CORS headers by design — it expects same-origin or trusted
 // callers).
 //
-// PORT DISCOVERY: if the daemon's preferred port is taken by another program,
-// the desktop shell walks preferred..preferred+5 and binds the first free one.
-// When a request fails at the network level, we probe the same candidate range
-// with GET /v2/health (which requires the bearer token — a 200 proves it's OUR
-// daemon, not whatever else answered) and pin the discovered base until it
-// stops responding.
+// The desktop shell may fall back to another loopback port. A successful
+// authenticated request, not a health probe alone, confirms the working route.
 
 export interface SaviDaemonConfig {
     readonly baseUrl: string;
@@ -70,11 +66,21 @@ export const normalizedBaseUrl = (baseUrl: string) => baseUrl.trim().replace(/\/
 // 8290 ("Tianxiao"). None are registered or common local-dev ports.
 const PORT_CANDIDATES = [4030, 4350, 3070, 6880, 8290];
 
-// The base that most recently answered /v2/health after a network failure on
-// the configured URL. Module state per extension context (background and the
-// offscreen document each discover independently — that's fine, it's one
-// health probe each).
-let discoveredBaseUrl: string | null = null;
+// Only reuse a working route for the connection that selected it. This
+// in-memory record is local to the extension context and never persisted.
+let discovered: { configured: string; base: string; config: SaviDaemonConfig } | undefined;
+const workingBase = (configured: string, config: SaviDaemonConfig) => {
+    if (!discovered) return configured;
+    if (
+        discovered.configured !== configured ||
+        discovered.config.token !== config.token ||
+        discovered.config.accountJwt !== config.accountJwt
+    ) {
+        discovered = undefined;
+        return configured;
+    }
+    return discovered.base;
+};
 
 /** The configured base plus its port-walk siblings (loopback hosts only —
  *  a remote/mDNS daemon has a fixed, deliberately-configured address). */
@@ -103,6 +109,8 @@ const candidateBaseUrls = (configuredBase: string): string[] => {
 const probeHealth = async (base: string, token: string): Promise<boolean> => {
     try {
         const response = await fetch(`${base}/v2/health`, {
+            redirect: 'error',
+            credentials: 'omit',
             headers: { Authorization: `Bearer ${token}` },
         });
         return response.ok;
@@ -131,15 +139,27 @@ const doFetch = async (base: string, config: SaviDaemonConfig, path: string, ini
             // Not JSON - status alone will have to do
         }
 
-        throw new Error(`savi daemon: ${message}`);
+        throw new SaviDaemonHttpError(response.status, message);
     }
 
     return await response.json();
 };
 
+export class SaviDaemonHttpError extends Error {
+    constructor(
+        readonly status: number,
+        message: string
+    ) {
+        super(`savi daemon: ${message}`);
+        this.name = 'SaviDaemonHttpError';
+    }
+}
+
+export const isDaemonResponseError = (error: unknown): boolean => error instanceof SaviDaemonHttpError;
+
 const request = async (config: SaviDaemonConfig, path: string, init: RequestInit) => {
     const configured = normalizedBaseUrl(config.baseUrl);
-    const base = discoveredBaseUrl ?? configured;
+    const base = workingBase(configured, config);
 
     try {
         return await doFetch(base, config, path, init);
@@ -147,11 +167,11 @@ const request = async (config: SaviDaemonConfig, path: string, init: RequestInit
         // HTTP-level errors (auth, 4xx/5xx) come back as our Error above and
         // mean the daemon WAS reached — rethrow. Only a network-level failure
         // (fetch rejection: nothing listening / port moved) triggers discovery.
-        if (e instanceof Error && e.message.startsWith('savi daemon:')) {
+        if (isDaemonResponseError(e) || init.signal?.aborted) {
             throw e;
         }
 
-        discoveredBaseUrl = null;
+        if (discovered?.base === base) discovered = undefined;
 
         for (const candidate of candidateBaseUrls(configured)) {
             if (candidate === base) {
@@ -159,8 +179,13 @@ const request = async (config: SaviDaemonConfig, path: string, init: RequestInit
             }
 
             if (await probeHealth(candidate, config.token)) {
-                discoveredBaseUrl = candidate;
-                return await doFetch(candidate, config, path, init);
+                const result = await doFetch(candidate, config, path, {
+                    ...init,
+                    redirect: 'error',
+                    credentials: 'omit',
+                });
+                discovered = { configured, base: candidate, config: { ...config } };
+                return result;
             }
         }
 
@@ -250,14 +275,31 @@ export const postPlaybackState = async (
     { captureId, seq, ops }: { captureId: string; seq: number; ops: unknown[] }
 ): Promise<{
     ok: boolean;
+    staleSeq?: boolean;
+    lastSeq?: number;
     audio?: string;
     audioRequested?: boolean;
     sessionGone?: boolean;
     openSegment?: string | null;
 }> => {
-    const body = await request(config, '/v2/capture/playback-state', jsonInit({ captureId, seq, ops }));
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), 10_000);
+    let body;
+    try {
+        body = await request(config, '/v2/capture/playback-state', {
+            ...jsonInit({ captureId, seq, ops }),
+            signal: abort.signal,
+        });
+    } finally {
+        clearTimeout(timer);
+    }
     return {
         ok: body.ok === true,
+        staleSeq: body.staleSeq === true,
+        lastSeq:
+            typeof body.lastSeq === 'number' && Number.isSafeInteger(body.lastSeq) && body.lastSeq >= 0
+                ? body.lastSeq
+                : undefined,
         audio: typeof body.audio === 'string' ? body.audio : undefined,
         // `audio: 'off'` alone cannot distinguish a subtitles-only session from
         // one whose ops are being discarded while it believes it is recording.
@@ -391,6 +433,14 @@ export const tokenize = async (config: SaviDaemonConfig, lang: string, text: str
     const body = await request(config, '/v2/tokenize', jsonInit({ lang, text }));
     return body.tokens ?? [];
 };
+
+/** Same local request, retaining the analyzer tokens used by heard evidence. */
+export const tokenizeWithAnalysis = async (
+    config: SaviDaemonConfig,
+    lang: string,
+    text: string
+): Promise<{ tokens: SaviToken[]; rawTokens?: SaviToken[] }> =>
+    request(config, '/v2/tokenize', jsonInit({ lang, text }));
 
 /** The daemon's word on why AI had nothing — it saw the credentials, so its
  *  account reasons are authoritative over anything guessed client-side.
@@ -578,3 +628,42 @@ export const finishCapture = async (config: SaviDaemonConfig, captureId: string)
         condenseWarning: body.condenseWarning,
     };
 };
+
+/** Own-review collection; Anki export is independently opted in and retryable. */
+export async function mineHeardTarget(
+    config: SaviDaemonConfig,
+    body: import('./target-types').HeardTargetMine & { eligible: boolean; autoMineToAnki: boolean }
+): Promise<{ ok: boolean; ankiPending?: boolean }> {
+    // The daemon verifies the signed-in owner as well as admission to the
+    // daemon. When the JWT itself is the bearer, send it only once.
+    if (!config.accountJwt?.trim() || !config.token.trim()) {
+        throw new Error('Sign in to Savi to collect target words');
+    }
+    const base = normalizedBaseUrl(config.baseUrl);
+    const url = new URL(base);
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    if (
+        (url.protocol !== 'https:' && !(local && url.protocol === 'http:')) ||
+        url.username ||
+        url.password ||
+        url.search ||
+        url.hash
+    ) {
+        throw new Error('Configure a loopback or HTTPS daemon for target words');
+    }
+    // Never use a target payload for discovery. Only reuse a working
+    // loopback route for this exact endpoint and signed-in connection.
+    const working = workingBase(base, config);
+    const target = local && url.pathname === '/' ? working : base;
+    const auth = config.token === config.accountJwt ? { baseUrl: base, token: config.token } : config;
+    try {
+        return await doFetch(target, auth, '/v2/targets/mine', {
+            ...jsonInit(body),
+            redirect: 'error',
+            credentials: 'omit',
+        });
+    } catch (error) {
+        if (!isDaemonResponseError(error) && discovered?.base === target) discovered = undefined;
+        throw error;
+    }
+}

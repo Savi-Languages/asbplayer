@@ -655,6 +655,9 @@ const settingsSchema = {
         webSocketServerUrl: {
             type: 'string',
         },
+        saviStudyToolbar: {
+            type: 'boolean',
+        },
         saviCaptureEnabled: {
             type: 'boolean',
         },
@@ -686,6 +689,9 @@ const settingsSchema = {
             type: 'number',
         },
         saviHoverGloss: {
+            type: 'boolean',
+        },
+        saviSpotifyTranslations: {
             type: 'boolean',
         },
         saviCloudUrl: {
