@@ -116,15 +116,20 @@ it('automatically records verified playback once, pauses segments, and respects 
     const f = await autoFixture();
     await f.advance();
     expect(sent.some((m) => m.command === 'savi-start-capture')).toBe(false);
+    expect(f.p.isCapturing()).toBe(false);
     f.play();
     await f.advance(12);
     expect(sent.filter((m) => m.command === 'savi-start-capture')).toEqual([
         expect.objectContaining({ manuallyRequested: false }),
     ]);
+    // What the background's ownership ping reads: a paused capture is still
+    // owned, a stopped one is not.
+    expect(f.p.isCapturing()).toBe(true);
     Object.defineProperty(f.media, 'paused', { value: true, writable: true });
     jest.advanceTimersByTime(250);
     await settle();
     expect(sent.filter((m) => m.command === 'savi-playback-state').at(-1)?.ops).toContainEqual({ op: 'segment-end' });
+    expect(f.p.isCapturing()).toBe(true);
     f.play();
     await f.advance(12);
     expect(sent.filter((m) => m.command === 'savi-start-capture')).toHaveLength(1);
@@ -133,6 +138,7 @@ it('automatically records verified playback once, pauses segments, and respects 
         .click();
     await f.advance(12);
     expect(sent.filter((m) => m.command === 'savi-start-capture')).toHaveLength(1);
+    expect(f.p.isCapturing()).toBe(false);
     document.querySelector('a')!.href = '/episode/abcdefghijklmnopqrstuv';
     await f.advance(1);
     f.importLines();
@@ -207,6 +213,7 @@ it('uses the daemon segment operation wire contract when recording starts and pa
     expect(sent.find((m) => m.command === 'savi-playback-state')).toEqual({
         command: 'savi-playback-state',
         episodeId: `spotify:episode:${id}`,
+        batchId: 1,
         ops: [{ op: 'segment-start', segment }, { op: 'segment-end' }],
     });
 });
@@ -222,7 +229,7 @@ afterEach(() => {
     jest.restoreAllMocks();
     document.body.replaceChildren();
 });
-it('does not offer saving for untimed imported text and clears it on a track change', async () => {
+it('bookmarks untimed imported text without enabling replay and clears it on a track change', async () => {
     const p = new SpotifyPanel({ send, settings: async () => ({ lang: 'ja', enabled: true, muted: false }) });
     p.start();
     await settle();
@@ -236,11 +243,26 @@ it('does not offer saving for untimed imported text and clears it on a track cha
     line.click();
     await settle();
     const save = Array.from(root.querySelectorAll('button')).find((b) => b.textContent === 'Save selected line')!;
-    expect(save.disabled).toBe(true);
-    expect(save.title).toMatch(/timed/i);
+    const replay = Array.from(root.querySelectorAll('button')).find((b) => b.textContent === 'Replay line')!;
+    expect(save.disabled).toBe(false);
+    jest.advanceTimersByTime(250);
+    expect(replay.disabled).toBe(true);
     save.click();
     await settle();
-    expect(sent.some((m) => m.command === 'savi-save-watch-interest')).toBe(false);
+    expect(sent.filter((m) => m.command === 'savi-save-watch-interest')).toEqual([
+        {
+            command: 'savi-save-watch-interest',
+            account: 'synthetic',
+            item: expect.objectContaining({
+                episodeId: 'spotify:track:1234567890123456789012',
+                kind: 'bookmark',
+                lineText: 'これはテストです',
+                textTiming: 'untimed',
+                lineStartMs: 0,
+                lineEndMs: 0,
+            }),
+        },
+    ]);
     const link = document.querySelector('a')!;
     link.href = '/episode/abcdefghijklmnopqrstuv';
     jest.advanceTimersByTime(250);
@@ -249,33 +271,44 @@ it('does not offer saving for untimed imported text and clears it on a track cha
     expect(textarea.value).toBe('');
     p.stop();
 });
-it('requires 1.5s paused continuous interest and rejects resume before the threshold', async () => {
-    const media = document.querySelector('audio')!;
-    const p = new SpotifyPanel({ send, settings: async () => ({ lang: 'ja', enabled: true, muted: false }) });
-    p.start();
-    await settle();
-    const root = document.querySelector('[data-savi-spotify]')!.shadowRoot!;
-    root.querySelector('textarea')!.value = '00:00:00.000 --> 00:01:00.000\n私のテスト';
-    Array.from(root.querySelectorAll('button'))
-        .find((b) => b.textContent === 'Use this text')!
-        .click();
-    root.querySelector<HTMLButtonElement>('.lines button')!.click();
-    await settle();
-    jest.advanceTimersByTime(1499);
-    await settle();
-    expect(sent.some((m) => m.command === 'savi-save-watch-interest')).toBe(false);
-    Object.defineProperty(media, 'paused', { value: false, writable: true });
-    jest.advanceTimersByTime(250);
-    await settle();
-    expect(sent.some((m) => m.command === 'savi-save-watch-interest')).toBe(false);
-    Object.defineProperty(media, 'paused', { value: true, writable: true });
-    jest.advanceTimersByTime(250);
-    root.querySelector<HTMLButtonElement>('.lines button')!.click();
-    jest.advanceTimersByTime(1500);
-    await settle();
-    expect(sent.filter((m) => m.command === 'savi-save-watch-interest')).toHaveLength(1);
-    p.stop();
-});
+it.each(['timed', 'untimed'])(
+    'requires 1.5s paused continuous interest for %s text and rejects an earlier resume',
+    async (timing) => {
+        const media = document.querySelector('audio')!;
+        const p = new SpotifyPanel({ send, settings: async () => ({ lang: 'ja', enabled: true, muted: false }) });
+        p.start();
+        await settle();
+        const root = document.querySelector('[data-savi-spotify]')!.shadowRoot!;
+        root.querySelector('textarea')!.value =
+            (timing === 'timed' ? '00:00:00.000 --> 00:01:00.000\n' : '') + '私のテスト';
+        Array.from(root.querySelectorAll('button'))
+            .find((b) => b.textContent === 'Use this text')!
+            .click();
+        root.querySelector<HTMLButtonElement>('.lines button')!.click();
+        await settle();
+        jest.advanceTimersByTime(1499);
+        await settle();
+        expect(sent.some((m) => m.command === 'savi-save-watch-interest')).toBe(false);
+        Object.defineProperty(media, 'paused', { value: false, writable: true });
+        jest.advanceTimersByTime(250);
+        await settle();
+        expect(sent.some((m) => m.command === 'savi-save-watch-interest')).toBe(false);
+        Object.defineProperty(media, 'paused', { value: true, writable: true });
+        jest.advanceTimersByTime(250);
+        root.querySelector<HTMLButtonElement>('.lines button')!.click();
+        jest.advanceTimersByTime(1500);
+        await settle();
+        const interests = sent.filter((m) => m.command === 'savi-save-watch-interest');
+        expect(interests).toHaveLength(1);
+        expect(interests[0].item).toMatchObject({
+            kind: 'hover',
+            textTiming: timing,
+            lineStartMs: 0,
+            lineEndMs: timing === 'timed' ? 60000 : 0,
+        });
+        p.stop();
+    }
+);
 
 it('automatically captures the playing episode from native timestamp groups without an API payload', async () => {
     const f = await autoFixture({ native: true });
@@ -331,4 +364,214 @@ it('minimizes and reopens the menu without stopping an active recording', async 
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
     expect(close.hidden).toBe(false);
     f.p.stop();
+});
+
+it('owns its capture until finishing has drained the pending playback chain', async () => {
+    const f = await autoFixture();
+    f.play();
+    await f.advance(12);
+    expect(f.p.isCapturing()).toBe(true);
+    let release!: () => void;
+    (f.p as any).captureChain = new Promise<void>((resolve) => {
+        release = resolve;
+    });
+    const finish = (f.p as any).finishCapture();
+    expect(f.p.isCapturing()).toBe(true);
+    release();
+    await finish;
+    expect(f.p.isCapturing()).toBe(false);
+    f.p.stop();
+});
+
+it('stops the matching controller on ownership handoff without reclaiming or finishing the new owner', async () => {
+    const f = await autoFixture();
+    f.play();
+    await f.advance(12);
+    expect(f.p.isCapturing()).toBe(true);
+    f.p.captureEnded({
+        command: 'savi-capture-ended',
+        src: 'https://open.spotify.com/track/abcdefghijklmnopqrstuv',
+        ok: false,
+        expired: false,
+        reason: 'ownership-transferred',
+    });
+    expect(f.p.isCapturing()).toBe(true);
+    f.p.captureEnded({
+        command: 'savi-capture-ended',
+        src: `https://open.spotify.com/track/${id}`,
+        ok: false,
+        expired: false,
+        reason: 'ownership-transferred',
+    });
+    expect(f.p.isCapturing()).toBe(false);
+    expect(Array.from(f.root.querySelectorAll('button')).some((b) => b.textContent === 'Record audio')).toBe(true);
+    await f.advance(140);
+    expect(sent.filter((m) => m.command === 'savi-start-capture')).toHaveLength(1);
+    expect(sent.filter((m) => m.command === 'savi-stop-capture')).toHaveLength(0);
+    f.p.stop();
+});
+
+it.each([true, false])('preserves a newer same-item recording when the old save result arrives (ok=%s)', async (ok) => {
+    const f = await autoFixture();
+    f.play();
+    await f.advance(12);
+    f.p.captureEnded({
+        command: 'savi-capture-ended',
+        src: `https://open.spotify.com/track/${id}`,
+        ok,
+        info: { totalLines: 1 },
+    });
+    expect(f.p.isCapturing()).toBe(true);
+    await f.advance(12);
+    expect(sent.filter((m) => m.command === 'savi-start-capture')).toHaveLength(1);
+    f.p.stop();
+});
+
+it('allows automatic capture again after idle expiry without treating it as a deliberate stop', async () => {
+    const f = await autoFixture();
+    f.play();
+    await f.advance(12);
+    f.p.captureEnded({
+        command: 'savi-capture-ended',
+        src: `https://open.spotify.com/track/${id}`,
+        ok: false,
+        expired: true,
+    });
+    expect(f.p.isCapturing()).toBe(false);
+    await f.advance(140);
+    expect(sent.filter((m) => m.command === 'savi-start-capture').length).toBeGreaterThan(1);
+    f.p.stop();
+});
+
+it.each(['sessionGone', 'ownerAbsent', 'notOwner'])(
+    'handles reordered playback ownership response %s without confusing expiry and transfer',
+    async (result) => {
+        const f = await autoFixture();
+        f.play();
+        await f.advance(12);
+        const panel = f.p as any;
+        panel.deps.send = async () => ({ ok: false, [result]: true });
+        panel.enqueueOps([{ type: 'segment-end' }]);
+        await panel.captureChain;
+        expect(f.p.isCapturing()).toBe(false);
+        if (result === 'sessionGone')
+            f.p.captureEnded({
+                command: 'savi-capture-ended',
+                src: `https://open.spotify.com/track/${id}`,
+                ok: false,
+                expired: true,
+            });
+        // Restore the real fixture's start responses before checking re-arming.
+        panel.deps.send = async (message: any) => {
+            await send(message);
+            return message.command === 'savi-start-capture'
+                ? { started: true, audio: { state: 'recording' } }
+                : { ok: true };
+        };
+        await f.advance(140);
+        expect(sent.filter((m) => m.command === 'savi-start-capture').length > 1).toBe(result === 'sessionGone');
+        f.p.stop();
+    }
+);
+
+it.each(['playing', 'paused', 'different item'])(
+    'rebuilds stale Spotify boundaries from live playback when %s',
+    async (playback) => {
+        const f = await autoFixture();
+        f.play();
+        await f.advance(12);
+        const panel = f.p as any;
+        await panel.captureChain;
+        const initialBatch = sent.filter((m) => m.command === 'savi-playback-state').at(-1)!;
+        let resolveFirst!: (value: unknown) => void;
+        const sendBatch = jest
+            .fn()
+            .mockImplementationOnce(() => new Promise((resolve) => (resolveFirst = resolve)))
+            .mockResolvedValue({ ok: true });
+        panel.deps.send = sendBatch;
+        panel.enqueueOps([{ type: 'segment-end' }]);
+        await settle();
+        const oldSegment = { segmentId: 'outdated', mediaTimeMs: 250, rate: 1 };
+        panel.enqueueOps([{ type: 'segment-start', segment: oldSegment }]);
+        f.media.currentTime += 0.25;
+        if (playback === 'paused') Object.defineProperty(f.media, 'paused', { value: true });
+        if (playback === 'different item') document.querySelector('a')!.href = '/episode/abcdefghijklmnopqrstuv';
+        resolveFirst({ ok: false, staleSeq: true, sequenceResynced: true });
+        await panel.captureChain;
+
+        expect(sendBatch).toHaveBeenCalledTimes(2);
+        const [[stale], [recovery]] = sendBatch.mock.calls;
+        expect(stale.batchId).toBeGreaterThan(initialBatch.batchId);
+        expect(recovery).toMatchObject({
+            episodeId: stale.episodeId,
+            generation: stale.generation,
+            batchId: stale.batchId + 2,
+            sequenceRecovery: true,
+        });
+        if (playback === 'playing') {
+            expect(recovery.ops).toEqual([
+                { op: 'segment-end' },
+                {
+                    op: 'segment-start',
+                    segment: { segmentId: expect.any(String), mediaTimeMs: f.media.currentTime * 1000, rate: 1 },
+                },
+            ]);
+            expect(recovery.ops[1].segment.segmentId).not.toBe(initialBatch.ops.at(-1).segment.segmentId);
+        } else {
+            expect(recovery.ops).toEqual([{ op: 'segment-end' }]);
+        }
+        f.p.stop();
+    }
+);
+
+it('retires Spotify capture on terminal staleness without stopping another owner', async () => {
+    const f = await autoFixture();
+    f.play();
+    await f.advance(12);
+    const panel = f.p as any;
+    await panel.captureChain;
+    const originalSend = panel.deps.send;
+    panel.deps.send = async (message: any) => {
+        if (message.command !== 'savi-playback-state') return originalSend(message);
+        sent.push(message);
+        return { ok: false, staleSeq: true };
+    };
+    const oldEpisode = panel.captureId;
+    panel.enqueueOps([{ type: 'segment-end' }]);
+    await panel.finishCapture();
+    expect(f.p.isCapturing()).toBe(false);
+    expect(panel.deliberatelyStopped.has(oldEpisode)).toBe(true);
+    expect(f.root.textContent).toContain('Recording updates were rejected.');
+    expect(sent.some((m) => m.command === 'savi-stop-capture')).toBe(false);
+    await f.advance(12);
+    expect(sent.filter((m) => m.command === 'savi-start-capture')).toHaveLength(1);
+    f.p.stop();
+});
+
+it('ignores a stale reply for a retired Spotify owner', async () => {
+    const p = new SpotifyPanel({ send, settings: async () => ({ lang: 'ja', enabled: true, muted: false }) });
+    const panel = p as any;
+    let resolveFirst!: (value: unknown) => void;
+    const sendBatch = jest
+        .fn()
+        .mockImplementationOnce(() => new Promise((resolve) => (resolveFirst = resolve)))
+        .mockResolvedValue({ ok: true });
+    panel.deps.send = sendBatch;
+    const episodeId = `spotify:episode:${id}`;
+    panel.captureId = episodeId;
+    panel.captureGeneration = 'old';
+    panel.enqueueOps([{ type: 'segment-end' }]);
+    await settle();
+    panel.enqueueOps([{ type: 'segment-end' }]);
+    panel.releaseLocalCapture(false);
+    panel.captureId = episodeId;
+    panel.captureGeneration = 'new';
+    panel.enqueueOps([{ type: 'segment-end' }]);
+    resolveFirst({ ok: false, staleSeq: true, sequenceResynced: true });
+    await panel.captureChain;
+    expect(sendBatch.mock.calls.map(([batch]) => [batch.generation, batch.batchId])).toEqual([
+        ['old', 1],
+        ['new', 3],
+    ]);
+    expect(p.isCapturing()).toBe(true);
 });
