@@ -122,6 +122,19 @@ it('notifies the original document before allowing another episode after reload'
         { documentId: 'original' }
     );
 });
+it('starts after saving a reloaded document even if its old message listener is gone', async () => {
+    send.mockRejectedValue(new Error('Receiving end does not exist'));
+    expect(
+        await handler._startCapture({ ...message, episodeId: 'episode-b' }, { ...owner, documentId: 'reloaded' })
+    ).toMatchObject({ started: true });
+    expect(finishCapture).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(
+        7,
+        expect.objectContaining({ message: expect.objectContaining({ ok: true, generation: 'original-generation' }) }),
+        { documentId: 'original' }
+    );
+    expect(stored).toMatchObject({ episodeId: 'episode-b', documentId: 'reloaded' });
+});
 it('retains the previous session and refuses a new start when saving it fails', async () => {
     (finishCapture as jest.Mock).mockRejectedValue(new Error('offline'));
     expect(
@@ -154,6 +167,11 @@ it.each([{ documentId: 'old-document' }, { frameId: 3 }])(
         expect(stored).toEqual(oldSession());
     }
 );
+it('rejects a previous episode Stop from the current tab and document', async () => {
+    expect(await handler._stopCapture('previous-episode', owner)).toMatchObject({ stopped: false });
+    expect(stored).toEqual(oldSession());
+    expect(finishCapture).not.toHaveBeenCalled();
+});
 it('rejects an old generation Stop even within the current document and episode', async () => {
     expect(await handler._stopCapture('episode-a', owner, 'previous-generation')).toMatchObject({ stopped: false });
     expect(stored).toEqual(oldSession());
