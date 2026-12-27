@@ -173,3 +173,20 @@ test('an empty or unrelated watch-interest outbox performs no cloud request', as
     expect(targetCloud).not.toHaveBeenCalled();
     expect(request).not.toHaveBeenCalled();
 });
+
+it.each([undefined, null, NaN, '1500', 1499, 1500.5])(
+    'rejects an invalid hover duration %s before queueing',
+    async (dwellMs) => {
+        const item = {
+            lang: 'ja',
+            episodeId: 'spotify:track:123',
+            kind: 'hover',
+            dwellMs,
+            lineText: '今日',
+            lineStartMs: 1000,
+            lineEndMs: 2500,
+        };
+        expect(await queueWatchInterest('local', 'a', item)).toEqual({ ok: false });
+        expect(Object.keys(pending).filter((k) => k.startsWith('saviWatchInterest:'))).toHaveLength(0);
+    }
+);

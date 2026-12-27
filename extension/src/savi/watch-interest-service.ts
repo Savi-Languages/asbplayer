@@ -45,7 +45,7 @@ export async function queueWatchInterest(url: string, account: string, item: any
         return { ok: false };
     if (
         !['hover', 'bookmark'].includes(item?.kind) ||
-        (item.kind === 'hover' && item.dwellMs < 1500) ||
+        (item.kind === 'hover' && (!Number.isSafeInteger(item.dwellMs) || item.dwellMs < 1500)) ||
         typeof item.lineText !== 'string' ||
         item.lineText.length > 16000 ||
         !Number.isSafeInteger(item.lineStartMs) ||
