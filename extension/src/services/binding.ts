@@ -1,3 +1,5 @@
+import { SaviWatchInterest } from '../savi/watch-interest';
+import { SaviTargetController } from '@/savi/target-controller';
 import {
     AckMessage,
     AnkiUiSavedState,
@@ -100,6 +102,8 @@ import { SaviCaptureController } from '../savi/capture-controller';
 import { SaviHoverDictionary } from '../savi/hover-dict';
 import { SaviGlossController } from '../savi/gloss';
 import { SaviGlossHover } from '../savi/gloss-hover';
+import { SaviHoverPause } from '../savi/hover-pause';
+import { replayFrom } from '../savi/replay';
 import { SaviControlsClearance } from '../savi/controls-clearance';
 import { SaviEncounterReporter } from '../savi/encounter-reporter';
 import { SaviRecordingGuardBanner } from '../savi/recording-guard-banner';
@@ -112,6 +116,8 @@ import { muteSite, siteKeyForUrl } from '../savi/muted-sites';
 import { dismissHushFor, isHushDismissed } from '../savi/hush-dismissed';
 import { getCachedRoamingSettings } from '../savi/cloud-settings';
 import { deriveEpisodeId } from '../savi/episode';
+import { SubtitleLanguageContext } from '../savi/subtitle-language-context';
+import { shouldPauseForAsbplayerHover, isSubtitleHoverTarget } from './pause-on-hover';
 
 let netflix = false;
 document.addEventListener('asbplayer-netflix-enabled', (e) => {
@@ -189,6 +195,8 @@ export default class Binding {
     private readonly _audioRecorder = new AudioRecorder();
     readonly bulkExportController: BulkExportController;
     readonly saviCaptureController: SaviCaptureController;
+    readonly saviWatchInterest: SaviWatchInterest;
+    readonly saviTargetController: SaviTargetController;
     readonly saviHoverDictionary: SaviHoverDictionary;
     readonly saviGlossController: SaviGlossController;
     readonly saviEncounterReporter: SaviEncounterReporter;
@@ -201,6 +209,7 @@ export default class Binding {
     readonly saviEngagementReporter: SaviEngagementReporter;
     readonly saviInteractionClock: SaviInteractionClock;
     readonly saviGlossHover: SaviGlossHover;
+    readonly saviHoverPause: SaviHoverPause;
     readonly saviControlsClearance: SaviControlsClearance;
     /** Last language verdict applied, so a re-sync that reaches the same
      *  conclusion doesn't restart the cluster (or re-log) on every poll. */
@@ -296,6 +305,7 @@ export default class Binding {
     private unsubscribeStatisticsSubtitleMine?: () => void;
 
     private readonly frameId?: string;
+    private readonly _subtitleLanguageContext = new SubtitleLanguageContext();
 
     constructor(video: HTMLMediaElement, hasPageScript: boolean, frameId?: string) {
         this.video = video;
@@ -318,9 +328,38 @@ export default class Binding {
             video,
             settings: this.settings,
             currentSubtitles: () => this.subtitleController.subtitles,
+            replay: (startMs) => this._replaySaviLine(startMs),
             videoSrc: () => this._registeredVideoSrc,
             subtitleFileName: () => this.subtitleFileName(),
+            subtitleLanguage: () =>
+                this._subtitleLanguageContext.language(
+                    this.subtitleController.subtitleFileNames ?? [],
+                    window.location.href,
+                    document.title
+                ),
             notify: (locKey, replacements) => this.subtitleController.notification(locKey, replacements),
+        });
+        this.saviWatchInterest = new SaviWatchInterest({
+            video,
+            replay: (startMs) => this._replaySaviLine(startMs),
+            onModeChange: (mode, hideText) => {
+                this.saviTargetController?.setImmersionMode(mode);
+                this.subtitleController.immersionHideSubtitles = hideText;
+                this.subtitleController.refreshCurrentSubtitle = true;
+            },
+            metadata: () => this.saviCaptureController.targetMetadata(),
+            subtitles: () => this.subtitleController.subtitles,
+            send: (message) => browser.runtime.sendMessage({ sender: 'savi-video', message }),
+        });
+        this.saviTargetController = new SaviTargetController({
+            video,
+            metadata: () => this.saviCaptureController.targetMetadata(),
+            subtitles: () => this.subtitleController.subtitles,
+            pause: () => this.pause(),
+            play: () => {
+                void this.play(true);
+            },
+            send: (message) => browser.runtime.sendMessage({ sender: 'savi-video', message }),
         });
         this.saviHoverDictionary = new SaviHoverDictionary(
             () => this.video,
@@ -335,7 +374,15 @@ export default class Binding {
             (lineText, word) => this.saviEncounterReporter.noteHoverRevealEnd(lineText, word),
             // Mining is collection, not failed recall: withdraw the reveal so
             // adding a card never lapses the card you just added.
-            (lineText, word) => this.saviEncounterReporter.noteHoverRetract(lineText, word)
+            (lineText, word) => this.saviEncounterReporter.noteHoverRetract(lineText, word),
+            undefined, // no platform adapter — this binding IS the video
+            // The tap panel pauses and resumes THROUGH the binding: on Netflix a
+            // raw video.pause()/play() fights the player (see pause/_playNetflix).
+            {
+                pause: () => this.pause(),
+                play: () => void this.play(true),
+                pauseAlreadyOwned: () => this.saviHoverPause.hasOwnedPause || this.pausedDueToHover,
+            }
         );
         // Glossing (SV-12/13): supplies gloss-ruby HTML to the subtitle controller;
         // a resolved gloss asks the controller to re-render the showing lines. The
@@ -349,15 +396,10 @@ export default class Binding {
             }
         );
         this.subtitleController.saviGloss = this.saviGlossController;
-        // On-demand hover glossing + the "hold the line at its end while hovering"
-        // pause. Uses the binding's Netflix-aware pause/play, and holds the line
-        // via the subtitle controller's willStopShowing signal below.
+        // Translation labels are mode-dependent; playback ownership is independent.
         this.saviGlossHover = new SaviGlossHover({
             gloss: this.saviGlossController,
             settings: this.settings,
-            video: () => this.video,
-            pause: () => this.pause(),
-            play: () => void this.play(),
             // For telling real subtitle lines from look-alike overlays (the
             // notification banner shares the subtitle DOM shape).
             subtitles: () => this.subtitleController.subtitles,
@@ -374,7 +416,19 @@ export default class Binding {
                 this.saviInteractionClock.note();
             },
         });
-        this.subtitleController.onSaviWillStopShowing = () => this.saviGlossHover.onWillStopShowing();
+        this.saviHoverPause = new SaviHoverPause({
+            video: this.video,
+            subtitles: () => this.subtitleController.subtitles,
+            enabled: () =>
+                this._saviLanguageActive &&
+                this.pauseOnHoverMode !== PauseOnHoverMode.disabled &&
+                !this.subtitleController.immersionHideSubtitles,
+            pause: () => this.pause(),
+            play: () => void this.play(true),
+            overPopup: (x, y) => this.saviHoverDictionary.isOverHoverSurface(x, y),
+            resumeOnLeave: () => this.pauseOnHoverMode === PauseOnHoverMode.inAndOut,
+            holdOpen: () => this.saviHoverDictionary.panelOpen,
+        });
         // Encounter recording (SV-18): every primary-track line that starts
         // showing is posted to the daemon as watch-time exposure, whether or not
         // audio capture is running.
@@ -397,6 +451,7 @@ export default class Binding {
                 }
             },
             onDeliveryRecovered: () => this.saviDaemonBanner.hide(),
+            onHeardAcknowledged: (message) => this.saviTargetController.onHeardAcknowledged(message),
         });
         this.subtitleController.onSaviStartedShowing = (subtitle) => {
             this.saviEncounterReporter.report(subtitle);
@@ -422,15 +477,17 @@ export default class Binding {
             glossMode: () => (this.saviGlossController.glossable ? 'glossed' : 'bare'),
             send: (message) => browser.runtime.sendMessage({ sender: 'savi-video', message }),
         });
-        // Lift the subtitles above the streaming player's control bar while it is
-        // visible (they share the same bottom strip and fight over the mouse),
-        // restoring the user's configured offset when it hides. Runtime-only.
+        // Rest the subtitles above where the streaming player's control bar
+        // appears (they share the same bottom strip and fight over the mouse) —
+        // always, not only while it is up, so the text never moves under a
+        // hovering cursor when the controls come and go. Runtime-only.
         this.saviControlsClearance = new SaviControlsClearance({
             video: () => this.video,
             applyOffset: (px) => {
                 this.subtitleController.bottomSubtitlePositionOffset = px;
                 this.subtitleController.refresh();
             },
+            currentOffset: () => this.subtitleController.bottomSubtitlePositionOffset,
         });
         this.hoveredToken = new HoveredToken();
         this.recordMedia = true;
@@ -592,7 +649,7 @@ export default class Binding {
 
                         seeking = true;
                         this.seek(subtitle.start / 1000);
-                        await this.play();
+                        await this.play(true);
                         seeking = false;
                     } finally {
                         seeking = false;
@@ -761,6 +818,10 @@ export default class Binding {
     }
 
     applySaviLanguageGate(verdict: LanguageGateVerdict) {
+        if (!this.subscribed) {
+            return;
+        }
+
         // Offer the manual hush only while we are guessing. Outside `unknown`
         // the control is either noise (we matched) or moot (savi is already off).
         this._saviHushWanted = verdict.reason === 'unknown';
@@ -797,6 +858,8 @@ export default class Binding {
             this.saviGlossHover.stop();
             this.saviEncounterReporter.stop();
             this.saviEngagementReporter.stop();
+            this.saviWatchInterest.stop();
+            this.saviTargetController.stop();
             this.saviHoverDictionary.stop();
             this.saviControlsClearance.stop();
             this.saviCaptureController.unbind();
@@ -804,13 +867,28 @@ export default class Binding {
         }
 
         console.info(`[savi language-gate] savi on for this video (${verdict.reason})`);
+        this.saviTargetController.start(lang);
+        this.saviWatchInterest.start(lang);
         this.saviCaptureController.bind();
         this.saviHoverDictionary.start();
-        void this.saviGlossController.start();
-        void this.saviGlossHover.start();
+        this.syncImmersionGloss();
         void this.saviEncounterReporter.start();
         void this.saviEngagementReporter.start();
         this.saviControlsClearance.start();
+    }
+
+    private syncImmersionGloss() {
+        if (this._saviLanguageActive) {
+            void Promise.all([this.saviGlossController.start(), this.saviGlossHover.start()]).then(() => {
+                if (!this._saviLanguageActive) {
+                    this.saviGlossController.stop();
+                    this.saviGlossHover.stop();
+                }
+            });
+        } else {
+            this.saviGlossController.stop();
+            this.saviGlossHover.stop();
+        }
     }
 
     _bind() {
@@ -820,13 +898,13 @@ export default class Binding {
             this.videoDataSyncController.requestSubtitles();
         });
         this.subtitleController.bind();
+        this.saviHoverPause.start();
         this.dragController.bind(this);
         this.mobileGestureController.bind();
         this.bulkExportController.bind();
         this.saviCaptureController.bind();
         this.saviHoverDictionary.start();
-        void this.saviGlossController.start();
-        void this.saviGlossHover.start();
+        this.syncImmersionGloss();
         void this.saviEncounterReporter.start();
         this.saviInteractionClock.bind();
         void this.saviEngagementReporter.start();
@@ -964,17 +1042,18 @@ export default class Binding {
             // Only pause when actually over subtitle TEXT — not the wide empty
             // space of the subtitle container (hovering the blank area beside
             // the text should not pause).
-            const overText = mouseEvent.target instanceof Element && mouseEvent.target.closest('[data-track]') !== null;
-            // When savi's on-demand hover feature is active it owns the hover-pause
-            // (holds the line at its END instead), so suppress asbplayer's IMMEDIATE
-            // pause-on-hover to avoid pausing the moment the cursor lands on a word.
+            const overText = isSubtitleHoverTarget(mouseEvent.target);
+            // When Savi handles the hover, let playback reach the subtitle boundary
+            // before holding. asbplayer's immediate hover-pause remains the fallback.
             if (
-                overText &&
-                this.pauseOnHoverMode !== PauseOnHoverMode.disabled &&
-                !this.saviGlossHover.isActive() &&
-                !this.video.paused
+                shouldPauseForAsbplayerHover({
+                    overSubtitleText: overText,
+                    pauseOnHoverEnabled: this.pauseOnHoverMode !== PauseOnHoverMode.disabled,
+                    videoPaused: this.video.paused,
+                    saviHoverPauseActive: this.saviHoverPause.handlesHover(mouseEvent.target),
+                })
             ) {
-                this.video.pause();
+                this.pause();
                 this.pausedDueToHover = true;
 
                 if (this.mouseMoveListener) {
@@ -987,10 +1066,10 @@ export default class Binding {
                     // own hover surfaces (the dictionary popup / the word→popup
                     // bridge) — so moving onto the popup to click "+ Add to Anki"
                     // keeps it paused. Resume only once off both.
-                    const onText = e.target instanceof Element && e.target.closest('[data-track]') !== null;
+                    const onText = isSubtitleHoverTarget(e.target);
                     const onHoverSurface = this.saviHoverDictionary.isOverHoverSurface(e.clientX, e.clientY);
                     if (this._shouldAutoResumeOnSubtitlesMouseOut && !onText && !onHoverSurface) {
-                        this.play();
+                        this.play(true);
                         this.pausedDueToHover = false;
                     }
                 };
@@ -1436,6 +1515,7 @@ export default class Binding {
 
     async _refreshSettings() {
         const currentSettings = await this.settings.getAll();
+        this.saviWatchInterest.setToolbarEnabled(currentSettings.saviStudyToolbar);
         this._seekDuration = currentSettings.seekDuration;
         this._speedChangeStep = currentSettings.speedChangeStep;
         this.seekableTracks = currentSettings.seekableTracks;
@@ -1456,10 +1536,12 @@ export default class Binding {
         this.pauseOnHoverMode = currentSettings.pauseOnHoverMode;
 
         this.subtitleController.displaySubtitles = currentSettings.streamingDisplaySubtitles;
-        this.subtitleController.bottomSubtitlePositionOffset = currentSettings.subtitlePositionOffset;
-        // The controls-clearance watcher lifts the runtime offset above the
-        // player's control bar; the SETTING stays its resting baseline.
+        // The SETTING is the floor; controls-clearance rests the runtime offset
+        // above the player's control bar. Apply ITS answer here, not the bare
+        // setting: writing the setting dropped the text onto the control strip
+        // on every settings reload, and it stayed there.
         this.saviControlsClearance.baseOffsetPx = currentSettings.subtitlePositionOffset;
+        this.subtitleController.bottomSubtitlePositionOffset = this.saviControlsClearance.effectiveOffsetPx();
         this.subtitleController.topSubtitlePositionOffset = currentSettings.topSubtitlePositionOffset;
         this.subtitleController.subtitlesWidth = currentSettings.subtitlesWidth;
         this.subtitleController.surroundingSubtitlesCountRadius = currentSettings.surroundingSubtitlesCountRadius;
@@ -1490,8 +1572,7 @@ export default class Binding {
         // others.
         void this.saviEncounterReporter.start();
         void this.saviEngagementReporter.start();
-        void this.saviGlossController.start();
-        void this.saviGlossHover.start();
+        this.syncImmersionGloss();
 
         if (convertNetflixRubyChanged || subtitleHtmlChanged) {
             this.subtitleController.cacheHtml();
@@ -1584,6 +1665,9 @@ export default class Binding {
         }
 
         this.saviCaptureController.unbind();
+        this.saviWatchInterest.stop();
+        this.saviHoverPause.stop();
+        this.saviTargetController.stop();
         this.saviHoverDictionary.stop();
         this.saviGlossController.stop();
         this.saviGlossHover.stop();
@@ -1678,7 +1762,7 @@ export default class Binding {
             this.recordingMediaWithScreenshot = this.takeScreenshot;
             const start = Math.max(0, subtitle.start - this.audioPaddingStart);
             this.seek(start / 1000);
-            await this.play();
+            await this.play(true);
         }
 
         if (!text || subtitle.text.includes(text.trim())) {
@@ -1764,7 +1848,7 @@ export default class Binding {
                 this.recordingPostMineAction = postMineAction;
 
                 if (this.video.paused) {
-                    await this.play();
+                    await this.play(true);
                 }
             }
 
@@ -1818,7 +1902,7 @@ export default class Binding {
         this.recordingState = RecordingState.requested;
         this.recordingMediaStartedTimestamp = this.video.currentTime * 1000;
         this.seek(Math.max(0, start - audioPaddingStart) / 1000);
-        await this.play();
+        await this.play(true);
 
         const command: VideoToExtensionCommand<RerecordMediaMessage> = {
             sender: 'asbplayer-video',
@@ -1850,7 +1934,13 @@ export default class Binding {
         }
     }
 
-    async play() {
+    private _replaySaviLine(startMs: number) {
+        this.saviTargetController?.skipPrewatchCard();
+        return replayFrom(this.video, startMs, (seconds) => this.seek(seconds), netflix);
+    }
+
+    async play(internal = false) {
+        if (internal) this.saviTargetController?.skipPrewatchCard();
         if (netflix) {
             await this._playNetflix();
             return;
@@ -1923,7 +2013,18 @@ export default class Binding {
         return await cropAndResize(maxWidth, maxHeight, rect, tabImageDataUrl);
     }
 
-    async loadSubtitles(files: File[], flatten: boolean, syncWithAsbplayerId?: string) {
+    async loadSubtitles(
+        files: File[],
+        flatten: boolean,
+        syncWithAsbplayerId?: string,
+        language?: string,
+        isCurrent: () => boolean = () => true
+    ): Promise<boolean> {
+        if (!isCurrent()) return false;
+        const subtitleFileNames = flatten && files.length > 0 ? [files[0].name] : files.map((file) => file.name);
+        const beginSubtitleLanguage = () =>
+            this._subtitleLanguageContext.begin(language, subtitleFileNames, window.location.href, document.title);
+
         const {
             streamingSubtitleListPreference,
             subtitleRegexFilter,
@@ -1941,6 +2042,8 @@ export default class Binding {
             'subtitleHtml',
             'convertNetflixRuby',
         ]);
+        if (!isCurrent()) return false;
+
         const syncWithAsbplayerTab = async (withSyncedAsbplayerOnly: boolean, withAsbplayerId: string | undefined) => {
             const syncMessage: VideoToExtensionCommand<ExtensionSyncMessage> = {
                 sender: 'asbplayer-video',
@@ -1961,7 +2064,10 @@ export default class Binding {
                 },
                 src: this._registeredVideoSrc,
             };
+            if (!isCurrent()) return false;
+            if (streamingSubtitleListPreference === SubtitleListPreference.app) beginSubtitleLanguage();
             browser.runtime.sendMessage(syncMessage);
+            return true;
         };
 
         switch (streamingSubtitleListPreference) {
@@ -1975,11 +2081,10 @@ export default class Binding {
                 });
                 const offset = rememberSubtitleOffset ? lastSubtitleOffset : 0;
                 const subtitles = await reader.subtitles(files, flatten);
+                if (!isCurrent()) return false;
 
-                // Order is important: sync with tab first, then update our subtitle controller
-                // since the subtitle controller may send coloring messages as soon as it gets
-                // the new subtitles, and the tab needs to have the new subtitles loaded before
-                // receiving their colors.
+                // Start forwarding before the local update. The forwarding path
+                // checks the request again after it serializes the files.
 
                 // If target asbplayer is not specified, then sync with any already-synced asbplayer
                 // Otherwise, sync with the target asbplayer.
@@ -1987,6 +2092,7 @@ export default class Binding {
                 const withSyncedAsbplayerOnly = syncWithAsbplayerId === undefined;
                 syncWithAsbplayerTab(withSyncedAsbplayerOnly, syncWithAsbplayerId);
 
+                beginSubtitleLanguage();
                 this._updateSubtitles(
                     subtitles.map((s, index) => ({
                         start: s.start + offset,
@@ -1999,16 +2105,19 @@ export default class Binding {
                         originalEnd: s.end,
                         tokenization: s.tokenization,
                     })),
-                    flatten ? [files[0].name] : files.map((f) => f.name)
+                    subtitleFileNames
                 );
-                break;
+                return true;
             case SubtitleListPreference.app:
-                syncWithAsbplayerTab(false, undefined);
-                break;
+                return syncWithAsbplayerTab(false, undefined);
         }
+        return false;
     }
 
     private _updateSubtitles(subtitles: IndexedSubtitleModel[], subtitleFileNames: string[]) {
+        // Commit language alongside the parsed files, so an in-flight load
+        // cannot replace the metadata belonging to subtitles still on screen.
+        this._subtitleLanguageContext.commit(subtitleFileNames);
         this.subtitleController.subtitles = subtitles;
         this.subtitleController.subtitleFileNames = subtitleFileNames;
         this.subtitleController.cacheHtml();
