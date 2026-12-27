@@ -3,7 +3,12 @@ jest.mock('./cloud-client', () => ({ resolveCloudBase: (url: string) => url }));
 jest.mock('./target-service', () => ({ targetCloud: jest.fn() }));
 import { storedAccount } from './account';
 import { targetCloud } from './target-service';
-import { queueWatchInterest, drainWatchInterest, watchInterestConfig } from './watch-interest-service';
+import {
+    queueWatchInterest,
+    drainWatchInterest,
+    setImmersionMode,
+    watchInterestConfig,
+} from './watch-interest-service';
 const pending: Record<string, any> = {};
 const request = jest.fn();
 beforeEach(() => {
@@ -88,6 +93,59 @@ test('Watch blocks automatic hover mining but permits deliberate bookmarks', asy
     expect(await queueWatchInterest('local', 'a', item)).toEqual({ ok: false });
     expect(await queueWatchInterest('local', 'a', { ...item, kind: 'bookmark' })).toEqual({ ok: true });
 });
+const untimedItem = {
+    lang: 'ja',
+    episodeId: 'spotify:track:1234567890123456789012',
+    kind: 'bookmark',
+    lineText: '最初の行',
+    textTiming: 'untimed',
+    lineStartMs: 0,
+    lineEndMs: 0,
+};
+
+test('queues and retries untimed interests by text, focus, and kind', async () => {
+    const focused = { ...untimedItem, focus: '最初' };
+    const secondLine = { ...untimedItem, lineText: '次の行' };
+    const hover = { ...untimedItem, kind: 'hover', dwellMs: 1500 };
+    expect(await queueWatchInterest('local', 'a', untimedItem)).toEqual({ ok: true });
+    await drainWatchInterest('local');
+    expect(await queueWatchInterest('local', 'a', { ...untimedItem, lineText: '  最初の行  ' })).toEqual({ ok: true });
+    expect(await queueWatchInterest('local', 'a', focused)).toEqual({ ok: true });
+    expect(await queueWatchInterest('local', 'a', { ...focused, focus: '  最初  ' })).toEqual({ ok: true });
+    expect(await queueWatchInterest('local', 'a', secondLine)).toEqual({ ok: true });
+    expect(await queueWatchInterest('local', 'a', hover)).toEqual({ ok: true });
+    await drainWatchInterest('local');
+
+    const keys = Object.keys(pending).filter((key) => key.startsWith('saviWatchInterest:'));
+    expect(keys).toHaveLength(4);
+    for (const key of keys) pending[key].retryAt = Date.now() - 1;
+    request.mockClear();
+    request.mockImplementation(async (path: string) =>
+        path === '/v2/settings'
+            ? { settings: { saviSavePausedHovers: { value: true }, saviImmersionMode: { value: 'explore' } } }
+            : {}
+    );
+    await drainWatchInterest('local');
+    const posted = request.mock.calls
+        .filter(([path, method]) => path === '/v2/watch-review' && method === 'POST')
+        .map(([, , item]) => item);
+    expect(posted).toHaveLength(4);
+    expect(posted).toEqual(expect.arrayContaining([untimedItem, focused, secondLine, hover]));
+    expect(keys.every((key) => pending[key] === undefined)).toBe(true);
+});
+
+test('rejects untimed spans, screenshots, and empty text', async () => {
+    for (const invalid of [
+        { lineStartMs: 1 },
+        { lineEndMs: 1000 },
+        { textTiming: undefined },
+        { screenshotDataUrl: 'data:image/jpeg;base64,AAAA' },
+        { lineText: '   ' },
+    ]) {
+        expect(await queueWatchInterest('local', 'a', { ...untimedItem, ...invalid })).toEqual({ ok: false });
+    }
+    expect(Object.keys(pending).filter((key) => key.startsWith('saviWatchInterest:'))).toHaveLength(0);
+});
 
 test('keeps an explicit bookmark when the same line already has a hover job', async () => {
     const item = {
@@ -104,42 +162,104 @@ test('keeps an explicit bookmark when the same line already has a hover job', as
     expect(Object.keys(pending).filter((key) => key.startsWith('saviWatchInterest:'))).toHaveLength(2);
 });
 
-test.each([400, 413, 422])('drops a permanently invalid watch-review job after HTTP %s', async (status) => {
+test.each([400, 413, 422])(
+    'drops a queued row after validation HTTP %s instead of retrying forever',
+    async (status) => {
+        const item = {
+            lang: 'ja',
+            episodeId: 'spotify:track:1234567890123456789012',
+            kind: 'bookmark',
+            lineText: '時間のある行',
+            textTiming: 'timed',
+            lineStartMs: 1000,
+            lineEndMs: 2000,
+        };
+        expect(await queueWatchInterest('local', 'a', item)).toEqual({ ok: true });
+        await drainWatchInterest('local').catch(() => {});
+        request.mockImplementation(async (path: string) => {
+            if (path === '/v2/settings')
+                return { settings: { saviSavePausedHovers: { value: true }, saviImmersionMode: { value: 'explore' } } };
+            throw { status };
+        });
+        const key = Object.keys(pending).find((candidate) => candidate.startsWith('saviWatchInterest:'))!;
+        pending[key].retryAt = Date.now() - 1;
+        await drainWatchInterest('local');
+        expect(pending[key]).toBeUndefined();
+    }
+);
+
+test.each([401, 403, 408, 429, 500])('retains a queued row after retryable HTTP %s', async (status) => {
     const item = {
         lang: 'ja',
-        episodeId: 'netflix:3',
+        episodeId: 'spotify:track:1234567890123456789012',
         kind: 'bookmark',
-        lineText: 'invalid',
+        lineText: '時間のある行',
+        textTiming: 'timed',
         lineStartMs: 1000,
         lineEndMs: 2000,
     };
     expect(await queueWatchInterest('local', 'a', item)).toEqual({ ok: true });
+    await drainWatchInterest('local').catch(() => {});
     request.mockImplementation(async (path: string) => {
-        if (path === '/v2/settings') return { settings: { saviSavePausedHovers: { value: true } } };
-        throw Object.assign(new Error(`HTTP ${status}`), { status });
+        if (path === '/v2/settings')
+            return { settings: { saviSavePausedHovers: { value: true }, saviImmersionMode: { value: 'explore' } } };
+        throw { status };
     });
+    const key = Object.keys(pending).find((candidate) => candidate.startsWith('saviWatchInterest:'))!;
+    pending[key].retryAt = Date.now() - 1;
     await drainWatchInterest('local');
-    expect(Object.keys(pending).filter((key) => key.startsWith('saviWatchInterest:'))).toHaveLength(0);
+    expect(pending[key].retryAt).toBeGreaterThan(Date.now());
 });
 
-test.each([401, 403, 408, 429, 500])('retains a retryable watch-review job after HTTP %s', async (status) => {
-    const item = {
-        lang: 'ja',
-        episodeId: 'netflix:4',
-        kind: 'bookmark',
-        lineText: 'retry',
-        lineStartMs: 1000,
-        lineEndMs: 2000,
-    };
-    expect(await queueWatchInterest('local', 'a', item)).toEqual({ ok: true });
-    request.mockImplementation(async (path: string) => {
-        if (path === '/v2/settings') return { settings: { saviSavePausedHovers: { value: true } } };
-        throw Object.assign(new Error(`HTTP ${status}`), { status });
+describe('local immersion modes', () => {
+    test('switches and restores modes without an account or cloud requests', async () => {
+        (storedAccount as jest.Mock).mockResolvedValue(null);
+        expect(await setImmersionMode('local', 'listen')).toMatchObject({ ok: true, mode: 'listen' });
+        expect(await watchInterestConfig('local')).toMatchObject({ enabled: false, mode: 'listen' });
+        expect(targetCloud).not.toHaveBeenCalled();
     });
-    await drainWatchInterest('local');
-    const jobs = Object.entries(pending).filter(([key]) => key.startsWith('saviWatchInterest:'));
-    expect(jobs).toHaveLength(1);
-    expect((jobs[0][1] as any).retryAt).toBeGreaterThan(Date.now());
+    test('an offline account can switch modes without enabling hover collection', async () => {
+        (targetCloud as jest.Mock).mockRejectedValue(new Error('offline'));
+        expect(await setImmersionMode('local', 'explore')).toMatchObject({ ok: true });
+        expect(await watchInterestConfig('local')).toMatchObject({ mode: 'explore', enabled: false });
+    });
+    test('local choices survive older cloud settings and stay scoped to account and backend', async () => {
+        await setImmersionMode('local', 'listen');
+        expect(await watchInterestConfig('local')).toMatchObject({ mode: 'listen' });
+        expect(await watchInterestConfig('other')).toMatchObject({ mode: 'explore' });
+        (storedAccount as jest.Mock).mockResolvedValue(null);
+        expect(await watchInterestConfig('local')).toMatchObject({ mode: 'watch' });
+    });
+    test('writes locally first and then syncs the timestamped choice to cloud', async () => {
+        jest.spyOn(Date, 'now').mockReturnValue(1234);
+        await expect(setImmersionMode('local', 'listen')).resolves.toMatchObject({ ok: true, mode: 'listen' });
+        expect(Object.values(pending)).toContainEqual({ mode: 'listen', at: 1234 });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(request).toHaveBeenCalledWith('/v2/settings/saviImmersionMode', 'PUT', {
+            value: 'listen',
+            updatedAtMs: 1234,
+        });
+        jest.restoreAllMocks();
+    });
+    test('a newer cloud timestamp replaces stale local shadow state', async () => {
+        pending['saviLocalImmersionMode:["local","a"]'] = { mode: 'listen', at: 100 };
+        request.mockImplementation(async (path: string) => {
+            if (path === '/v2/settings')
+                return {
+                    settings: {
+                        saviSavePausedHovers: { value: true },
+                        saviImmersionMode: { value: 'explore', updatedAtMs: 200 },
+                    },
+                };
+            return {};
+        });
+        expect(await watchInterestConfig('local')).toMatchObject({ mode: 'listen' });
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(await watchInterestConfig('local')).toMatchObject({ mode: 'explore' });
+    });
 });
 
 test('honors bookmark retry backoff even when automatic hover saving is disabled', async () => {
@@ -183,10 +303,13 @@ it.each([undefined, null, NaN, '1500', 1499, 1500.5])(
             kind: 'hover',
             dwellMs,
             lineText: '今日',
-            lineStartMs: 1000,
-            lineEndMs: 2500,
         };
-        expect(await queueWatchInterest('local', 'a', item)).toEqual({ ok: false });
+        for (const clock of [
+            { lineStartMs: 0, lineEndMs: 0, textTiming: 'untimed' },
+            { lineStartMs: 1000, lineEndMs: 2500 },
+        ]) {
+            expect(await queueWatchInterest('local', 'a', { ...item, ...clock })).toEqual({ ok: false });
+        }
         expect(Object.keys(pending).filter((k) => k.startsWith('saviWatchInterest:'))).toHaveLength(0);
     }
 );

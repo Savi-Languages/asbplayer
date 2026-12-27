@@ -1,5 +1,6 @@
 import { captureWatchScreenshot } from './watch-screenshot';
 import { lineElement } from './hover-dict';
+import { VideoAnchor } from './anchor';
 
 interface Cue {
     text: string;
@@ -9,11 +10,12 @@ interface Cue {
 }
 interface Sources {
     video: HTMLMediaElement;
-    seek(seconds: number): void;
-    play(): void;
     subtitles(): readonly Cue[];
     metadata(): { episodeId?: string; title: string; show?: string };
     send(message: unknown): Promise<any>;
+    replay?(startMs: number): Promise<void>;
+    seek?(seconds: number): void;
+    play?(): void;
     onModeChange?(mode: string, hideText: boolean): void;
 }
 const normalize = (text: string) =>
@@ -21,6 +23,7 @@ const normalize = (text: string) =>
         .replace(/<[^>]*>/g, '')
         .replace(/\s+/g, '')
         .trim();
+const CONTROL_IDLE_MS = 2500;
 /** Only exact, current primary subtitle cues qualify; overlay notifications don't. */
 export function interestCue(cues: readonly Cue[], text: string, timeMs: number): Cue | undefined {
     return cues.find(
@@ -32,10 +35,19 @@ export class SaviWatchInterest {
     private mode = 'watch';
     private revealed = false;
     private toolbarEnabled = false;
+    private configRevision = 0;
     private toolbar?: HTMLElement;
     private toolbarHost?: HTMLElement;
     private revealButton?: HTMLButtonElement;
+    private detailsButton?: HTMLButtonElement;
     private status?: HTMLElement;
+    private availability?: HTMLElement;
+    private replayButton?: HTMLButtonElement;
+    private bookmarkButton?: HTMLButtonElement;
+    private controlRefresh?: ReturnType<typeof setInterval>;
+    private modeRevision = 0;
+    private savingMode = false;
+    private savingBookmark = false;
     private account = '';
     private enabled = false;
     private bound = false;
@@ -43,11 +55,10 @@ export class SaviWatchInterest {
     private element: HTMLElement | null = null;
     private timer?: ReturnType<typeof setTimeout>;
     private refresh?: ReturnType<typeof setInterval>;
+    private controlTimer?: ReturnType<typeof setTimeout>;
+    private controlsCollapsed = true;
+    private anchor?: VideoAnchor;
     private saved = new Set<string>();
-    private configRevision = 0;
-    private modeRevision = 0;
-    private modeWritesInFlight = 0;
-    private modeWriteQueue: Promise<void> = Promise.resolve();
     constructor(private readonly deps: Sources) {}
     start(lang: string) {
         if (this.bound && this.lang === lang) return;
@@ -61,11 +72,19 @@ export class SaviWatchInterest {
         for (const event of ['play', 'seeking']) this.deps.video.addEventListener(event, this.clear);
         this.deps.video.addEventListener('pause', this.arm);
         if (this.toolbarEnabled) this.mountControls();
+        this.deps.video.addEventListener('timeupdate', this.updateControls);
+        this.deps.video.addEventListener('seeked', this.updateControls);
+        this.controlRefresh = setInterval(this.updateControls, 500);
         void this.config();
         this.refresh = setInterval(() => void this.config(), 60000);
     }
     stop() {
         this.bound = false;
+        clearInterval(this.controlRefresh);
+        this.deps.video.removeEventListener('timeupdate', this.updateControls);
+        this.deps.video.removeEventListener('seeked', this.updateControls);
+        this.savingMode = false;
+        this.savingBookmark = false;
         this.unmountControls();
         this.mode = 'watch';
         this.revealed = false;
@@ -78,14 +97,17 @@ export class SaviWatchInterest {
         this.account = '';
         this.saved.clear();
         this.clear();
+        clearTimeout(this.controlTimer);
+        this.controlTimer = undefined;
         clearInterval(this.refresh);
         document.removeEventListener('mousemove', this.move);
         document.removeEventListener('mouseout', this.leave);
+        document.removeEventListener('pointerdown', this.outsidePointer, true);
         window.removeEventListener('blur', this.clear);
         for (const event of ['play', 'seeking']) this.deps.video.removeEventListener(event, this.clear);
         this.deps.video.removeEventListener('pause', this.arm);
     }
-    /** Local opt-in: hiding the only Reveal control must also restore subtitle text. */
+    /** Hiding the only Reveal control restores text without changing the saved mode. */
     setToolbarEnabled(enabled: boolean) {
         if (this.toolbarEnabled === enabled) return;
         this.toolbarEnabled = enabled;
@@ -95,46 +117,60 @@ export class SaviWatchInterest {
         this.updateMode();
     }
     private unmountControls() {
+        clearTimeout(this.controlTimer);
+        this.controlTimer = undefined;
+        document.removeEventListener('pointerdown', this.outsidePointer, true);
         this.toolbarHost?.remove();
+        this.anchor?.destroy();
+        this.anchor = undefined;
         this.toolbarHost = undefined;
         this.toolbar = undefined;
         this.revealButton = undefined;
+        this.detailsButton = undefined;
         this.status = undefined;
+        this.availability = undefined;
+        this.replayButton = undefined;
+        this.bookmarkButton = undefined;
     }
     private async config() {
         const generation = this.generation;
-        const revision = ++this.configRevision;
-        const modeRevision = this.modeRevision;
-        const startedDuringModeWrite = this.modeWritesInFlight > 0;
+        // A refresh begun during a save can read the previous preference, even
+        // if its response arrives after the save succeeds.
+        const revision = this.savingMode ? undefined : this.modeRevision;
+        const configRevision = ++this.configRevision;
         try {
             const result = await this.deps.send({ command: 'savi-watch-interest-config' });
-            if (
-                !this.bound ||
-                generation !== this.generation ||
-                revision !== this.configRevision ||
-                modeRevision !== this.modeRevision ||
-                startedDuringModeWrite
-            )
-                return;
+            if (!this.bound || generation !== this.generation || configRevision !== this.configRevision) return;
             if (this.account !== result?.account) {
                 this.clear();
                 this.saved.clear();
             }
             this.account = result?.account ?? '';
             this.enabled = result?.enabled === true;
-            const nextMode = result?.mode ?? 'watch';
+            const nextMode = revision === this.modeRevision ? (result?.mode ?? 'watch') : this.mode;
             if (nextMode !== this.mode) this.revealed = false;
             this.mode = nextMode;
             this.updateMode();
+            this.showControls();
             if (!this.enabled) this.clear();
         } catch {
-            if (revision !== this.configRevision || modeRevision !== this.modeRevision) return;
+            if (
+                !this.bound ||
+                generation !== this.generation ||
+                configRevision !== this.configRevision ||
+                revision !== this.modeRevision
+            )
+                return;
             this.enabled = false;
+            this.showControls();
             this.clear();
         }
     }
     private fullscreen = () => {
-        if (this.toolbarHost) (document.fullscreenElement ?? document.body).append(this.toolbarHost);
+        if (this.toolbarHost) {
+            (document.fullscreenElement ?? document.body).append(this.toolbarHost);
+            this.anchor?.schedule();
+        }
     };
     private updateMode() {
         this.deps.onModeChange?.(this.mode, this.toolbarEnabled && this.mode === 'listen' && !this.revealed);
@@ -147,18 +183,146 @@ export class SaviWatchInterest {
             this.revealButton.textContent = this.revealed ? 'Hide text' : 'Reveal text';
         }
         if (this.mode !== 'explore') this.clear();
+        this.updateControls();
+    }
+    private replayCue() {
+        const now = this.deps.video.currentTime * 1000;
+        const cues = this.deps
+            .subtitles()
+            .filter(
+                (c) =>
+                    (c.track ?? 0) === 0 &&
+                    c.text.trim() &&
+                    Number.isFinite(c.start) &&
+                    Number.isFinite(c.end) &&
+                    c.start >= 0 &&
+                    c.end > c.start
+            );
+        const current = cues.find((c) => c.start <= now && now < c.end);
+        const previous = cues
+            .filter((c) => c.start <= now)
+            .reduce<Cue | undefined>((latest, c) => (!latest || c.start > latest.start ? c : latest), undefined);
+        return (
+            current ??
+            previous ??
+            cues.reduce<Cue | undefined>((first, c) => (!first || c.start < first.start ? c : first), undefined)
+        );
+    }
+    private updateControls = () => {
+        if (!this.bound) return;
+        const cue = this.replayCue();
+        const now = this.deps.video.currentTime * 1000;
+        const reasons: string[] = [];
+        if (this.replayButton) {
+            this.replayButton.disabled = !cue;
+            this.replayButton.textContent = !cue
+                ? 'Replay line'
+                : now < cue.start
+                  ? 'Play first line'
+                  : now >= cue.end
+                    ? 'Replay previous line'
+                    : 'Replay line';
+            this.replayButton.title = cue
+                ? 'Play from the beginning of this subtitle.'
+                : 'Load subtitles to replay a line.';
+        }
+        if (!cue) reasons.push('Load subtitles to use Replay.');
+        if (this.revealButton) {
+            this.revealButton.disabled = this.mode !== 'listen' || !cue;
+            this.revealButton.title = !cue
+                ? 'Load subtitles to use Reveal text.'
+                : this.mode === 'listen'
+                  ? 'Show or hide subtitles.'
+                  : 'Reveal text is available in Listen mode.';
+        }
+        if (this.mode !== 'listen') reasons.push('Reveal text is available in Listen mode.');
+        const current = this.deps.subtitles().some((c) => (c.track ?? 0) === 0 && c.start <= now && now < c.end);
+        const bookmarkReason = !this.account
+            ? 'Sign in to bookmark moments.'
+            : !this.deps.metadata().episodeId
+              ? 'This video is not identified yet.'
+              : !current
+                ? 'Play or seek to a subtitle to bookmark it.'
+                : '';
+        if (this.bookmarkButton) {
+            this.bookmarkButton.disabled = !!bookmarkReason || this.savingBookmark;
+            this.bookmarkButton.textContent = this.savingBookmark ? 'Saving…' : 'Bookmark';
+            this.bookmarkButton.title = bookmarkReason || 'Save this subtitle to your Savi library.';
+        }
+        if (bookmarkReason) reasons.push(bookmarkReason);
+        if (this.availability) this.availability.textContent = reasons.join(' ');
+        this.toolbar?.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((b) => {
+            b.disabled = this.savingMode;
+        });
+    };
+    private async changeMode(mode: string) {
+        if (this.savingMode) return;
+        const generation = this.generation;
+        const previous = this.mode;
+        const previousReveal = this.revealed;
+        this.modeRevision++;
+        this.mode = mode;
+        this.revealed = false;
+        this.savingMode = true;
+        this.updateMode();
+        if (this.status) this.status.textContent = 'Saving preference…';
+        try {
+            const result = await this.deps.send({ command: 'savi-set-immersion-mode', mode });
+            if (!this.bound || generation !== this.generation) return;
+            if (!result?.ok) throw new Error('Mode not saved');
+            if (this.status)
+                this.status.textContent = `${mode[0].toUpperCase() + mode.slice(1)} mode · saved on this browser`;
+        } catch {
+            if (!this.bound || generation !== this.generation) return;
+            this.mode = previous;
+            this.revealed = previousReveal;
+            if (this.status) this.status.textContent = 'Could not save mode on this browser. Try again.';
+        } finally {
+            if (this.bound && generation === this.generation) {
+                this.savingMode = false;
+                this.updateMode();
+            }
+        }
+    }
+    private async replayLine() {
+        const cue = this.replayCue();
+        const generation = this.generation;
+        if (!cue) {
+            this.updateControls();
+            return;
+        }
+        try {
+            if (this.deps.replay) await this.deps.replay(cue.start);
+            else if (this.deps.seek && this.deps.play) {
+                this.deps.seek(cue.start / 1000);
+                this.deps.play();
+            } else {
+                this.deps.video.currentTime = cue.start / 1000;
+                await this.deps.video.play();
+            }
+            if (!this.bound || generation !== this.generation) return;
+            if (this.status) this.status.textContent = 'Playing from the start of the subtitle.';
+        } catch {
+            if (!this.bound || generation !== this.generation) return;
+            if (this.status)
+                this.status.textContent = 'Could not replay this line. Press Play on the video and try again.';
+        }
+        this.updateControls();
     }
     private mountControls() {
         const host = document.createElement('div');
         host.dataset.saviImmersion = 'true';
         Object.assign(host.style, {
             position: 'fixed',
-            left: '16px',
-            bottom: '90px',
+            display: 'none',
             zIndex: '2147483600',
             fontSize: '12px',
         });
         const shadow = host.attachShadow({ mode: 'open' });
+        const style = document.createElement('style');
+        style.textContent =
+            'button:disabled { opacity:.4; cursor:not-allowed !important; } button:focus-visible { outline:2px solid #4cc2ff; outline-offset:2px; }';
+        shadow.append(style);
         const box = document.createElement('div');
         Object.assign(box.style, {
             background: '#111820ed',
@@ -188,35 +352,7 @@ export class SaviWatchInterest {
         };
         for (const mode of ['watch', 'explore', 'listen']) {
             const b = button(mode[0].toUpperCase() + mode.slice(1), () => {
-                const revision = ++this.modeRevision;
-                const generation = this.generation;
-                this.modeWritesInFlight++;
-                this.modeWriteQueue = this.modeWriteQueue
-                    .catch(() => {})
-                    .then(async () => {
-                        if (!this.bound || generation !== this.generation) return;
-                        const r = await this.deps.send({ command: 'savi-set-immersion-mode', mode });
-                        if (!this.bound || generation !== this.generation || revision !== this.modeRevision) return;
-                        if (!r?.ok) {
-                            if (this.status) this.status.textContent = 'Could not save mode. Try again.';
-                            return;
-                        }
-                        this.mode = mode;
-                        this.revealed = false;
-                        this.updateMode();
-                    })
-                    .catch(() => {
-                        if (
-                            this.bound &&
-                            generation === this.generation &&
-                            revision === this.modeRevision &&
-                            this.status
-                        )
-                            this.status.textContent = 'Mode unavailable.';
-                    })
-                    .finally(() => {
-                        this.modeWritesInFlight--;
-                    });
+                void this.changeMode(mode);
             });
             b.dataset.mode = mode;
         }
@@ -224,42 +360,78 @@ export class SaviWatchInterest {
             this.revealed = !this.revealed;
             this.updateMode();
         });
-        button('Replay line', () => {
-            const cue = this.deps
-                .subtitles()
-                .find(
-                    (c) =>
-                        (c.track ?? 0) === 0 &&
-                        c.start <= this.deps.video.currentTime * 1000 &&
-                        this.deps.video.currentTime * 1000 < c.end
-                );
-            if (cue) {
-                this.deps.seek(cue.start / 1000);
-                this.deps.play();
-            }
+        this.replayButton = button('Replay line', () => {
+            void this.replayLine();
         });
-        button('Bookmark', () => {
-            void this.bookmark();
+        this.bookmarkButton = button('Bookmark', () => {
+            const generation = this.generation;
+            this.savingBookmark = true;
+            this.updateControls();
+            void this.bookmark().finally(() => {
+                if (generation === this.generation) {
+                    this.savingBookmark = false;
+                    this.updateControls();
+                }
+            });
         });
+        const availability = document.createElement('span');
+        availability.id = 'availability';
+        Object.assign(availability.style, { width: '100%', fontSize: '12px', lineHeight: '1.5', color: '#a6b3c1' });
+        this.availability = availability;
+        for (const control of [this.revealButton, this.replayButton, this.bookmarkButton])
+            control.setAttribute('aria-describedby', 'availability');
         const details = button('−', () => {
-            const collapsed = box.dataset.collapsed !== 'true';
-            box.dataset.collapsed = String(collapsed);
-            for (const child of Array.from(box.children)) {
-                if (child !== details) (child as HTMLElement).style.display = collapsed ? 'none' : '';
-            }
-            details.textContent = collapsed ? 'Savi modes' : '−';
+            this.setControlsCollapsed(!this.controlsCollapsed);
         });
+        this.detailsButton = details;
         const status = document.createElement('span');
         status.setAttribute('role', 'status');
         box.append(status);
         this.status = status;
+        box.append(availability);
         shadow.append(box);
         (document.fullscreenElement ?? document.body).append(host);
         this.toolbarHost = host;
         this.toolbar = box;
-        details.click();
+        this.anchor = new VideoAnchor(host, () => this.deps.video, 'top-left', 18);
+        document.addEventListener('pointerdown', this.outsidePointer, true);
+        this.setControlsCollapsed(true);
         this.updateMode();
     }
+    private setControlsCollapsed(collapsed: boolean) {
+        this.controlsCollapsed = collapsed;
+        if (!this.toolbar || !this.detailsButton) return;
+        this.toolbar.dataset.collapsed = String(collapsed);
+        for (const child of Array.from(this.toolbar.children)) {
+            if (child !== this.detailsButton) (child as HTMLElement).style.display = collapsed ? 'none' : '';
+        }
+        this.detailsButton.textContent = collapsed ? 'Savi modes' : '−';
+        this.detailsButton.setAttribute('aria-expanded', String(!collapsed));
+        this.detailsButton.setAttribute('aria-label', collapsed ? 'Expand study controls' : 'Collapse study controls');
+        if (collapsed) this.scheduleControlsHide();
+        else clearTimeout(this.controlTimer);
+        this.anchor?.schedule();
+    }
+    private showControls() {
+        if (!this.toolbarHost) return;
+        this.toolbarHost.style.display = 'block';
+        this.anchor?.schedule();
+        if (this.controlsCollapsed) this.scheduleControlsHide();
+    }
+    private hideControls() {
+        clearTimeout(this.controlTimer);
+        this.controlTimer = undefined;
+        if (this.toolbarHost) this.toolbarHost.style.display = 'none';
+    }
+    private scheduleControlsHide() {
+        clearTimeout(this.controlTimer);
+        if (!this.controlsCollapsed) return;
+        this.controlTimer = setTimeout(() => this.hideControls(), CONTROL_IDLE_MS);
+    }
+    private outsidePointer = (event: Event) => {
+        if (this.controlsCollapsed || !this.toolbarHost || event.composedPath().includes(this.toolbarHost)) return;
+        this.setControlsCollapsed(true);
+    };
     private async saveMoment(account: string, item: any) {
         const generation = this.generation;
         const time = this.deps.video.currentTime;
@@ -344,6 +516,7 @@ export class SaviWatchInterest {
         if (!this.element?.contains(event.relatedTarget as Node | null)) this.clear();
     };
     private move = (event: MouseEvent) => {
+        this.showControls();
         const element = lineElement(event.target);
         if (element === this.element) return;
         this.clear();

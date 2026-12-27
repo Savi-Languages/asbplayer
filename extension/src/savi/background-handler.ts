@@ -20,6 +20,7 @@ import {
     SaviGlossLineMessage,
     SaviGlossLineResponse,
     SaviGlossTranslateMessage,
+    SaviSubtitleTranslateMessage,
     SaviGlossTranslateResponse,
     SaviWarmProjectionsMessage,
     SaviWarmProjectionsResponse,
@@ -73,7 +74,12 @@ import {
 import {
     clearCaptureSession,
     getCaptureSession,
+    getCaptureRetirement,
+    completePlaybackSequenceRecovery,
+    expireCaptureSession,
+    markCaptureStopRequested,
     nextPlaybackSeq,
+    resyncPlaybackSequence,
     setCaptureSession,
     CaptureSessionRecord,
     SaviCaptureAudio,
@@ -197,7 +203,7 @@ export default class SaviCommandHandler implements CommandHandler {
                     });
                 return true;
             case 'savi-stop-capture':
-                this._stopCapture().then(sendResponse);
+                this._stopCapture(command.message.episodeId, sender, command.message.generation).then(sendResponse);
                 return true;
             case 'savi-playback-state':
                 this._playbackState(command.message as SaviPlaybackStateMessage, sender)
@@ -306,6 +312,11 @@ export default class SaviCommandHandler implements CommandHandler {
                 return true;
             case 'savi-gloss-translate':
                 this._glossTranslate(command.message as SaviGlossTranslateMessage)
+                    .then(sendResponse)
+                    .catch(() => sendResponse({} as SaviGlossTranslateResponse));
+                return true;
+            case 'savi-subtitle-translate':
+                this._subtitleTranslate(command.message as SaviSubtitleTranslateMessage)
                     .then(sendResponse)
                     .catch(() => sendResponse({} as SaviGlossTranslateResponse));
                 return true;
@@ -488,10 +499,32 @@ export default class SaviCommandHandler implements CommandHandler {
         }
     }
 
-    // Glossing (SV-12): translate ONE word into the user's known language, with
-    // the whole line as DeepL context. Straight to the cloud with the account
-    // JWT (added in cloud-client) — CORS blocks this from the content script.
-    // Empty response = signed out / all providers failed → the label is skipped.
+    // Whole subtitle translation shares the authenticated cloud provider chain.
+    // Failures are converted to an unavailable response by the command dispatcher.
+    private async _subtitleTranslate(message: SaviSubtitleTranslateMessage): Promise<SaviGlossTranslateResponse> {
+        if (
+            typeof message.text !== 'string' ||
+            !message.text.trim() ||
+            message.text.length > 4000 ||
+            typeof message.sourceLang !== 'string' ||
+            !/^[a-z]{2,3}(-[a-zA-Z0-9]{2,8})*$/.test(message.sourceLang) ||
+            typeof message.targetLang !== 'string' ||
+            !/^[a-z]{2,3}(-[a-zA-Z0-9]{2,8})*$/.test(message.targetLang) ||
+            (message.context !== undefined && (typeof message.context !== 'string' || message.context.length > 8000))
+        )
+            return {};
+        const { saviCloudUrl } = await this._settings.get(['saviCloudUrl']);
+        const result = await cloudTranslate(
+            saviCloudUrl,
+            message.text,
+            message.targetLang,
+            message.sourceLang,
+            message.context
+        );
+        return { text: result.text, provider: result.provider };
+    }
+
+    // Word glosses use the user's known language and sentence context.
     private async _glossTranslate(message: SaviGlossTranslateMessage): Promise<SaviGlossTranslateResponse> {
         try {
             const { saviCloudUrl } = await this._settings.get(['saviCloudUrl']);
@@ -825,7 +858,20 @@ export default class SaviCommandHandler implements CommandHandler {
         }
     }
 
-    private async _startCapture(
+    private _captureStartChain: Promise<unknown> = Promise.resolve();
+
+    private _startCapture(
+        message: SaviStartCaptureMessage,
+        sender: Browser.runtime.MessageSender
+    ): Promise<SaviStartCaptureResponse> {
+        // Reserve ownership in order, including the daemon start/subtitle
+        // handshake. Two callers cannot both observe an empty session.
+        const run = this._captureStartChain.then(() => this._startCaptureOnce(message, sender));
+        this._captureStartChain = run.catch(() => {});
+        return run;
+    }
+
+    private async _startCaptureOnce(
         message: SaviStartCaptureMessage,
         sender: Browser.runtime.MessageSender
     ): Promise<SaviStartCaptureResponse> {
@@ -848,16 +894,50 @@ export default class SaviCommandHandler implements CommandHandler {
         const existing = await getCaptureSession();
 
         if (existing !== undefined) {
-            if (await isStaleCaptureSession(existing, message.episodeId, tabId, config)) {
-                await clearCaptureSession();
+            if (
+                existing.stopRequested ||
+                (await isStaleCaptureSession(existing, message.episodeId, tabId, config, sender))
+            ) {
+                let notified = false;
+                if (existing.stopRequested || existing.episodeId !== message.episodeId) {
+                    const active = await captureState(config);
+                    if (active === undefined || active.includes(existing.episodeId)) {
+                        // Save and notify the confirmed old owner before handing
+                        // the daemon's one capture slot to a new episode.
+                        if (!(await this._finishAndNotify(config, existing))) {
+                            return {
+                                started: false,
+                                errorCode: 'other',
+                                errorMessage:
+                                    'Could not finish the previous recording. Retry after the daemon reconnects.',
+                            };
+                        }
+                        notified = true;
+                    }
+                }
+                if (!notified) this._notifyRetiredOwner(existing);
+                await clearCaptureSession(existing);
             } else {
-                // One session at a time (the daemon has one tap).
+                // One session at a time (the daemon has one tap). Say WHERE it
+                // is: the bare message left no way to find the capture to stop.
+                const where = existing.tabId === tabId ? 'in this tab' : 'in another tab';
+                const what = existing.title ? ` (${existing.title})` : '';
                 return {
                     started: false,
                     errorCode: 'already-capturing',
-                    errorMessage: 'a savi capture is already running',
+                    errorMessage: `a savi capture is already running ${where}${what}`,
                 };
             }
+        }
+
+        if (message.episodeId.startsWith('spotify:')) {
+            const audible = await browser.tabs.query({ audible: true });
+            if (audible.some((tab) => tab.id !== tabId))
+                return {
+                    started: false,
+                    errorCode: 'other',
+                    errorMessage: 'Pause other audible browser tabs before recording Spotify.',
+                };
         }
 
         const { saviAudioRecording } = await this._settings.get(['saviAudioRecording']);
@@ -894,32 +974,56 @@ export default class SaviCommandHandler implements CommandHandler {
             };
         }
 
+        const generation = crypto.randomUUID();
         await setCaptureSession({
+            generation,
             tabId,
             src: message.src,
+            documentId: sender.documentId,
+            frameId: sender.frameId,
             captureId,
             episodeId: message.episodeId,
             title: message.title,
+            // setCaptureSession carries the persisted sequence floor forward,
+            // including same-daemon-capture resumes after owner retirement.
             seq: 0,
             audio,
         });
-        return { started: true, captureId, audio };
+        return { started: true, captureId, generation, audio };
     }
 
-    private async _stopCapture(): Promise<SaviStopCaptureResponse> {
+    private async _stopCapture(
+        expectedEpisodeId?: string,
+        sender?: Browser.runtime.MessageSender,
+        generation?: string
+    ): Promise<SaviStopCaptureResponse> {
         const session = await getCaptureSession();
 
         if (session === undefined) {
-            return { stopped: false, errorMessage: 'no savi capture is running' };
+            return { stopped: false, alreadyStopped: true, errorMessage: 'no savi capture is running' };
         }
 
+        if (
+            (sender?.tab?.id !== undefined &&
+                (session.tabId !== sender.tab.id ||
+                    (session.documentId !== undefined && sender.documentId !== session.documentId) ||
+                    (session.frameId !== undefined && sender.frameId !== session.frameId))) ||
+            (expectedEpisodeId !== undefined && session.episodeId !== expectedEpisodeId) ||
+            (generation !== undefined && session.generation !== generation)
+        ) {
+            return { stopped: false, errorMessage: 'Another tab owns this capture.' };
+        }
         const config = await this._daemonConfig();
-        await clearCaptureSession();
-
         if (!config) {
-            // The daemon keeps the session resumable; nothing to finish now.
+            // Keep the recording resumable, and remember the validated Stop
+            // so a later start can finish it after credentials are restored.
+            if (!(await markCaptureStopRequested(session)))
+                return { stopped: false, errorMessage: 'Another recording now owns this capture.' };
             return { stopped: false, errorMessage: 'sign in to savi (or set a daemon token) to finish' };
         }
+
+        if (!(await clearCaptureSession(session)))
+            return { stopped: false, errorMessage: 'Another recording now owns this capture.' };
 
         // Acknowledge immediately; the finish result (stitching can take a
         // while) travels out-of-band as savi-capture-ended. The pending fetch
@@ -929,7 +1033,7 @@ export default class SaviCommandHandler implements CommandHandler {
         return { stopped: true };
     }
 
-    private async _finishAndNotify(config: SaviDaemonConfig, session: CaptureSessionRecord): Promise<void> {
+    private async _finishAndNotify(config: SaviDaemonConfig, session: CaptureSessionRecord): Promise<boolean> {
         let ended: SaviCaptureEndedToVideoMessage;
 
         try {
@@ -946,9 +1050,34 @@ export default class SaviCommandHandler implements CommandHandler {
 
         const command: SaviCommand<SaviCaptureEndedToVideoMessage> = {
             sender: 'savi-extension-to-video',
-            message: ended,
+            message: { ...ended, generation: session.generation },
         };
-        browser.tabs.sendMessage(session.tabId, command).catch(() => {});
+        // Delivery is best-effort; an unresponsive document must not hold
+        // the capture queue after the daemon has saved the recording.
+        if (session.documentId) {
+            void browser.tabs.sendMessage(session.tabId, command, { documentId: session.documentId }).catch(() => {});
+        } else {
+            void browser.tabs.sendMessage(session.tabId, command).catch(() => {});
+        }
+        return ended.ok;
+    }
+
+    private _notifyRetiredOwner(session: CaptureSessionRecord, expired = false) {
+        const command: SaviCommand<SaviCaptureEndedToVideoMessage> = {
+            sender: 'savi-extension-to-video',
+            message: {
+                command: 'savi-capture-ended',
+                src: session.src,
+                generation: session.generation,
+                reason: expired ? undefined : 'ownership-transferred',
+                ok: false,
+                expired,
+                errorMessage: 'This tab no longer owns the recording. Use Record to start again.',
+            },
+        };
+        void browser.tabs
+            .sendMessage(session.tabId, command, session.documentId ? { documentId: session.documentId } : undefined)
+            .catch(() => {});
     }
 
     // Playback-state relay: per-batch seq allocated (and persisted) up front,
@@ -957,18 +1086,51 @@ export default class SaviCommandHandler implements CommandHandler {
     // warning (the daemon's stitcher self-heals a lost segment-end).
     private _playbackChain: Promise<unknown> = Promise.resolve();
 
+    private async _absentCaptureResponse(
+        message: SaviPlaybackStateMessage,
+        sender: Browser.runtime.MessageSender
+    ): Promise<SaviPlaybackStateResponse> {
+        const retired = await getCaptureRetirement();
+        if (
+            retired?.expired &&
+            message.generation !== undefined &&
+            retired.generation === message.generation &&
+            retired.tabId === sender.tab?.id &&
+            retired.episodeId === message.episodeId &&
+            (retired.documentId === undefined || retired.documentId === sender.documentId) &&
+            (retired.frameId === undefined || retired.frameId === sender.frameId)
+        )
+            return { ok: false, sessionGone: true };
+        return { ok: false, ownerAbsent: true };
+    }
+
     private async _playbackState(
         message: SaviPlaybackStateMessage,
         sender: Browser.runtime.MessageSender
     ): Promise<SaviPlaybackStateResponse> {
         const tabId = sender.tab?.id;
         const run = this._playbackChain.then(async (): Promise<SaviPlaybackStateResponse> => {
-            const allocated = await nextPlaybackSeq();
+            let ownerPresent = false;
+            const allocated = await nextPlaybackSeq(
+                (session) => {
+                    ownerPresent = true;
+                    return (
+                        !session.stopRequested &&
+                        (tabId === undefined || session.tabId === tabId) &&
+                        (message.episodeId === undefined || session.episodeId === message.episodeId) &&
+                        (message.generation === undefined || session.generation === message.generation) &&
+                        (session.documentId === undefined || session.documentId === sender.documentId) &&
+                        (session.frameId === undefined || session.frameId === sender.frameId)
+                    );
+                },
+                message.batchId,
+                message.sequenceRecovery
+            );
+            if (!allocated)
+                return ownerPresent ? { ok: false, notOwner: true } : this._absentCaptureResponse(message, sender);
 
-            if (allocated === undefined || (tabId !== undefined && allocated.session.tabId !== tabId)) {
-                return { ok: false };
-            }
-
+            if (allocated.superseded) return { ok: true };
+            if (allocated.resync) return { ok: false, staleSeq: true, sequenceResynced: true };
             const config = await this._daemonConfig();
 
             if (!config) {
@@ -976,42 +1138,113 @@ export default class SaviCommandHandler implements CommandHandler {
             }
 
             const { session, seq } = allocated;
-            const post = () => postPlaybackState(config, { captureId: session.captureId, seq, ops: message.ops });
+            const otherTabAudible =
+                session.episodeId.startsWith('spotify:') &&
+                (await browser.tabs.query({ audible: true })).some((tab) => tab.id !== tabId);
+            // Preserve the recovery batch's identity. If Spotify cannot safely
+            // start, wait for a fresh sample instead of posting different ops
+            // with the same sequence and then acknowledging a replay.
+            if (otherTabAudible && message.sequenceRecovery) return { ok: false, audio: 'off' };
+            const ops = otherTabAudible ? [{ op: 'segment-end' } as const] : message.ops;
+            const post = () => postPlaybackState(config, { captureId: session.captureId, seq, ops });
 
-            const handle = async (result: Awaited<ReturnType<typeof post>>): Promise<SaviPlaybackStateResponse> => {
+            const accepted = async (result: Awaited<ReturnType<typeof post>>): Promise<SaviPlaybackStateResponse> => {
+                if (otherTabAudible) return { ok: false, audio: 'off' };
+                if (message.sequenceRecovery && !(await completePlaybackSequenceRecovery(session, seq)))
+                    return { ok: false, notOwner: true };
+                return {
+                    ok: true,
+                    audio: result.audio,
+                    audioRequested: result.audioRequested,
+                    openSegment: result.openSegment,
+                };
+            };
+            const handle = async (
+                result: Awaited<ReturnType<typeof post>>,
+                retried: boolean
+            ): Promise<SaviPlaybackStateResponse> => {
                 if (result.sessionGone) {
                     // The daemon finished this session behind our back (orphan
                     // sweep after a long idle, or a daemon restart). Drop the
                     // stale bookkeeping and tell the tab so the capture
                     // controller restarts — the new take merges with whatever
                     // was already finished.
-                    await clearCaptureSession();
+                    const retirement = await expireCaptureSession(session);
+                    if (!retirement)
+                        return (await getCaptureSession())
+                            ? { ok: false, notOwner: true }
+                            : this._absentCaptureResponse(message, sender);
+                    if (!retirement.expired) {
+                        this._notifyRetiredOwner(session);
+                        return { ok: false, ownerAbsent: true };
+                    }
                     const command: SaviCommand<SaviCaptureEndedToVideoMessage> = {
                         sender: 'savi-extension-to-video',
-                        message: { command: 'savi-capture-ended', src: session.src, ok: false, expired: true },
+                        message: {
+                            command: 'savi-capture-ended',
+                            src: session.src,
+                            generation: session.generation,
+                            ok: false,
+                            expired: true,
+                        },
                     };
-                    browser.tabs.sendMessage(session.tabId, command).catch(() => {});
+                    browser.tabs
+                        .sendMessage(
+                            session.tabId,
+                            command,
+                            session.documentId ? { documentId: session.documentId } : undefined
+                        )
+                        .catch(() => {});
                     return { ok: false, sessionGone: true };
                 }
+                if (result.staleSeq) {
+                    // Repeating this exact HTTP batch after a lost reply must
+                    // not replay an end/start pair at a new sequence number.
+                    const lastOp = ops.at(-1);
+                    // Legacy replies have no cursor. On a retry, a reported
+                    // open segment can still confirm the requested end state.
+                    const desiredOpen = lastOp?.op === 'segment-start' ? lastOp.segment.segmentId : null;
+                    const legacyStateMatches =
+                        result.lastSeq === undefined && lastOp !== undefined && result.openSegment === desiredOpen;
+                    if ((retried || allocated.replayed) && (result.lastSeq === seq || legacyStateMatches)) {
+                        return accepted(result);
+                    }
+                    const recovery = await resyncPlaybackSequence(session, result.lastSeq);
+                    if (recovery === 'not-owner') return { ok: false, notOwner: true };
+                    if (recovery === 'blocked' && !(await clearCaptureSession(session)))
+                        return { ok: false, notOwner: true };
+                    // Do not finish: another profile may now own the same daemon
+                    // capture. Its files/tap must survive our local retirement.
+                    return { ok: false, staleSeq: true, sequenceResynced: recovery === 'resynced' };
+                }
+                if (result.ok) return accepted(result);
                 return {
-                    ok: result.ok,
+                    ok: false,
                     audio: result.audio,
                     audioRequested: result.audioRequested,
                     openSegment: result.openSegment,
                 };
             };
 
+            let result: Awaited<ReturnType<typeof post>>;
+            let retried = false;
             try {
-                return await handle(await post());
-            } catch (e) {
+                result = await post();
+            } catch (error) {
+                if (isDaemonResponseError(error)) return { ok: false };
                 try {
-                    // Same seq on retry: the daemon never saw the failed send.
-                    return await handle(await post());
-                } catch (e2) {
-                    console.warn('savi: playback-state batch dropped', e2);
+                    // A timeout can happen AFTER application. Repeat the same
+                    // seq so the daemon cannot apply the boundaries twice.
+                    retried = true;
+                    result = await post();
+                } catch (retryError) {
+                    console.warn('savi: playback-state batch dropped', retryError);
                     return { ok: false };
                 }
             }
+            // Storage/retirement errors are not transport failures; never retry
+            // a batch merely because processing its successful reply failed.
+            return handle(result, retried);
         });
         this._playbackChain = run.catch(() => {});
         return run;
@@ -1036,11 +1269,20 @@ export default class SaviCommandHandler implements CommandHandler {
             const active = await captureState(config);
 
             if (active !== undefined && !active.includes(session.episodeId)) {
-                await clearCaptureSession();
-                return { active: false };
+                const retirement = await expireCaptureSession(session);
+                if (retirement) {
+                    this._notifyRetiredOwner(session, retirement.expired);
+                    return { active: false };
+                }
+                const current = await getCaptureSession();
+                return current
+                    ? { active: true, episodeId: current.episodeId, title: current.title, tabId: current.tabId }
+                    : { active: false };
             }
         }
 
+        // A silent owner can be frozen or still starting. Keep its recording
+        // visible; a new document's Start can recover a confirmed reload.
         return { active: true, episodeId: session.episodeId, title: session.title, tabId: session.tabId };
     }
 
@@ -1068,7 +1310,7 @@ export const finishCaptureForClosedTab = async (tabId: number, settings: Setting
         return;
     }
 
-    await clearCaptureSession();
+    if (!(await clearCaptureSession(session))) return;
     const { saviDaemonUrl, saviDaemonToken } = await settings.get(['saviDaemonUrl', 'saviDaemonToken']);
     const { bearer, accountJwt } = await daemonCredentials(saviDaemonToken);
 

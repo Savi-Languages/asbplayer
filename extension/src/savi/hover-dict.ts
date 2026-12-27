@@ -11,6 +11,24 @@ import { subtitleTokens } from './token-cache';
 // fetches from content scripts).
 
 import { SaviDictEntry, SaviKanjiFull, SaviKanjiInfo, SaviToken } from './daemon-client';
+import { headwordReading } from './headword';
+import {
+    Box,
+    boxBottom,
+    boxRight,
+    HitPad,
+    highlightBoxes,
+    popupAnchor,
+    textExtent,
+    TokenSpan,
+    boxesEqual,
+    fragmentBoxes,
+    tokenSpanAtOffset,
+    tokenSpanAtPoint,
+} from './hit-test';
+// The offset-based helpers live in hit-test.ts now; still exported from here
+// for their existing importers.
+export { rangeForCharSpan, tokenAtOffset, tokenSpanAtOffset } from './hit-test';
 import {
     SaviCaptureFrameMessage,
     SaviCaptureFrameResponse,
@@ -35,6 +53,7 @@ import { deriveEpisodeId } from './episode';
 import { SaviWordPanel, WordContext } from './word-panel';
 import { friendlySaviError } from './savi-errors';
 import { cropAndResize } from '@project/common/src/image-transformer';
+import { hostOverlay } from '@/services/top-layer';
 
 // The overlay that stacks subtitle lines (the target language AND its
 // translation). We never tokenize this whole thing — we resolve the single
@@ -51,38 +70,12 @@ export const SUBTITLE_CONTAINER = '.asbplayer-subtitles, .asbplayer-fullscreen-s
 const LANG = 'ja';
 // Hiragana, katakana, CJK (+ Ext. A), compatibility ideographs, halfwidth kana.
 const JAPANESE = /[぀-ヿ㐀-䶿一-鿿豈-﫿ｦ-ﾟ]/;
-const HOVER_DEBOUNCE_MS = 0; // fire as good as immediately; tokenize/dict are cached
 const SHOT_MAX_WIDTH = 960; // cap the mined card's screenshot width (height scales)
 // Grace period before hiding once the cursor leaves the subtitle line, so the
 // visible gap between the word and the popup can be crossed to click a button.
 const HIDE_GRACE_MS = 250;
 const TOKENIZE_CACHE_MAX = 64;
 const DICT_CACHE_MAX = 300;
-
-/** The token whose `[start, start+len)` range contains `offset`, plus that
- *  span — tokens concatenate back to the line (the daemon emits gap tokens for
- *  any whitespace it would otherwise drop), so a running sum of surface lengths
- *  locates the word under a character offset. Pure — unit-tested without the
- *  DOM. */
-export function tokenSpanAtOffset(
-    tokens: SaviToken[],
-    offset: number
-): { token: SaviToken; start: number; end: number } | null {
-    let start = 0;
-    for (const token of tokens) {
-        const end = start + token.text.length;
-        if (offset >= start && offset < end) {
-            return { token, start, end };
-        }
-        start = end;
-    }
-    return null;
-}
-
-/** The token under `offset`, or null. Thin wrapper over {@link tokenSpanAtOffset}. */
-export function tokenAtOffset(tokens: SaviToken[], offset: number): SaviToken | null {
-    return tokenSpanAtOffset(tokens, offset)?.token ?? null;
-}
 
 /** The term to look up for a token: its dictionary form (lemma) when the
  *  analyzer supplied one — needed to un-inflect verbs/adjectives (続け → 続ける)
@@ -92,29 +85,6 @@ export function tokenAtOffset(tokens: SaviToken[], offset: number): SaviToken | 
  *  so looking up the surface defines them instead of silently skipping them. */
 export function lookupTermFor(token: SaviToken): string {
     return token.lemma ?? token.text;
-}
-
-/** A DOM Range covering characters `[start, end)` of `root`'s text, walking
- *  across nested text nodes (asbplayer may wrap a line in inner spans). Null if
- *  the span runs past the available text. Used to box the hovered word. */
-export function rangeForCharSpan(root: HTMLElement, start: number, end: number): Range | null {
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    const range = document.createRange();
-    let acc = 0;
-    let started = false;
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-        const len = node.textContent?.length ?? 0;
-        if (!started && acc + len > start) {
-            range.setStart(node, start - acc);
-            started = true;
-        }
-        if (started && acc + len >= end) {
-            range.setEnd(node, end - acc);
-            return range;
-        }
-        acc += len;
-    }
-    return null;
 }
 
 type SaviVideoMessage =
@@ -151,22 +121,6 @@ export function lineElement(target: EventTarget | null): HTMLElement | null {
     return null;
 }
 
-/** Char offset of (x,y) within `el`'s text, or null if the caret isn't inside. */
-function caretOffsetWithin(el: HTMLElement, x: number, y: number): number | null {
-    const range = caretRangeFromPoint(x, y);
-    if (!range || !el.contains(range.startContainer)) {
-        return null;
-    }
-    const measure = document.createRange();
-    measure.setStart(el, 0);
-    try {
-        measure.setEnd(range.startContainer, range.startOffset);
-    } catch {
-        return null;
-    }
-    return measure.toString().length;
-}
-
 export function caretRangeFromPoint(x: number, y: number): Range | null {
     const doc = document as unknown as {
         caretRangeFromPoint?: (x: number, y: number) => Range | null;
@@ -187,7 +141,7 @@ export function caretRangeFromPoint(x: number, y: number): Range | null {
 
 const POPUP_BG = '#171b22';
 const ARROW_SIZE = 7; // px; the triangle that points from the popup to the word
-const POPUP_GAP = 12; // px of clear space between the word and the popup body
+const POPUP_MIN_GAP = 48; // leave the neighboring text row accessible
 
 const POPUP_STYLE: Partial<CSSStyleDeclaration> = {
     position: 'fixed',
@@ -196,7 +150,7 @@ const POPUP_STYLE: Partial<CSSStyleDeclaration> = {
     background: POPUP_BG,
     color: '#e8eaed',
     border: '1px solid #2a313c',
-    borderRadius: '12px',
+    borderRadius: '14px',
     padding: '15px 18px',
     boxShadow: '0 8px 30px rgba(0,0,0,0.5)',
     font: '14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Hiragino Sans", "Noto Sans JP", sans-serif',
@@ -211,12 +165,19 @@ const HIGHLIGHT_STYLE: Partial<CSSStyleDeclaration> = {
     zIndex: '2147483646', // just beneath the popup
     pointerEvents: 'none',
     boxSizing: 'border-box',
-    border: '1.5px solid rgba(255, 255, 255, 0.7)',
+    padding: '0', // inline, so the popover UA padding never applies in the top layer
+    border: '1.5px solid rgba(76, 194, 255, 0.8)',
     borderRadius: '5px',
-    background: 'rgba(255, 255, 255, 0.12)',
+    background: 'rgba(76, 194, 255, 0.14)',
     transition: 'left 60ms linear, top 60ms linear, width 60ms linear, height 60ms linear',
     display: 'none',
 };
+
+// What lifting an overlay into the top layer must not take away: the popover
+// UA reset drops an overlay's own border (see hostOverlay).
+const POPUP_KEEP: Partial<CSSStyleDeclaration> = { border: POPUP_STYLE.border };
+const HIGHLIGHT_KEEP: Partial<CSSStyleDeclaration> = { border: HIGHLIGHT_STYLE.border };
+const TOAST_KEEP: Partial<CSSStyleDeclaration> = { border: '1px solid' };
 
 // The "+ Add to Anki" button at the bottom of the popup. The popup itself is
 // interactive (pointer-events:auto) and stays alive while hovered, so the
@@ -229,9 +190,9 @@ const MINE_BTN_STYLE: Partial<CSSStyleDeclaration> = {
     fontSize: '13px',
     fontWeight: '600',
     color: '#171b22',
-    background: '#ffd166',
+    background: '#4cc2ff',
     border: 'none',
-    borderRadius: '7px',
+    borderRadius: '10px',
     cursor: 'pointer',
 };
 
@@ -246,7 +207,7 @@ const BREAKDOWN_BTN_STYLE: Partial<CSSStyleDeclaration> = {
     color: '#cfd6df',
     background: 'transparent',
     border: '1px solid #3a424e',
-    borderRadius: '7px',
+    borderRadius: '10px',
     cursor: 'pointer',
 };
 
@@ -263,7 +224,8 @@ function renderEntry(
     const head = document.createElement('div');
     Object.assign(head.style, { fontSize: '20px', fontWeight: '650', lineHeight: '1.3', marginBottom: '6px' });
     head.textContent = term;
-    if (token.reading && token.reading !== term) {
+    const headReading = headwordReading(term, token, entries);
+    if (headReading) {
         const reading = document.createElement('span');
         Object.assign(reading.style, {
             fontSize: '13px',
@@ -271,7 +233,7 @@ function renderEntry(
             marginLeft: '8px',
             fontWeight: '400',
         });
-        reading.textContent = token.reading;
+        reading.textContent = headReading;
         head.appendChild(reading);
     }
     root.appendChild(head);
@@ -358,22 +320,42 @@ function renderEntry(
     return root;
 }
 
-// Anchor the popup to the WORD (not the cursor), centered above it with a clear
-// gap, and point the arrow at the word's center. Flips below when there's no
-// room above.
-function positionPopup(popup: HTMLDivElement, arrow: HTMLDivElement, word: DOMRect) {
-    const pr = popup.getBoundingClientRect();
+// Anchor the popup to the hovered word's row fragment horizontally and to the
+// whole cue vertically: centered above the cue with a clear gap, arrow pointing
+// at the fragment's center. Above the CUE rather than the fragment, because a
+// word on a wrapped cue's second row would otherwise get the popup sitting on
+// top of the first row. The gap scales with the ROW height (`rowHeight`, the
+// hovered fragment's) so a neighboring text row stays accessible; a popup
+// taller than the space scrolls internally instead of covering that row or
+// leaving the viewport; and it flips below when there is more room there.
+export function positionPopup(
+    popup: HTMLDivElement,
+    arrow: HTMLDivElement,
+    anchor: Box,
+    rowHeight: number = anchor.height
+) {
+    const content = popup.querySelector<HTMLElement>('[data-savi-popup-content]');
+    if (content) content.style.maxHeight = '';
+    let pr = popup.getBoundingClientRect();
     const margin = 8;
-    const wordCenterX = word.left + word.width / 2;
+    const wordCenterX = anchor.left + anchor.width / 2;
 
     let left = wordCenterX - pr.width / 2;
     left = Math.max(margin, Math.min(left, window.innerWidth - pr.width - margin));
 
-    let top = word.top - pr.height - POPUP_GAP - ARROW_SIZE; // prefer above
-    const below = top < margin;
-    if (below) {
-        top = word.bottom + POPUP_GAP + ARROW_SIZE;
+    const anchorBottom = boxBottom(anchor);
+    const gap = Math.max(POPUP_MIN_GAP, Math.ceil(rowHeight * 1.8));
+    const aboveSpace = Math.max(0, anchor.top - gap - ARROW_SIZE - margin);
+    const belowSpace = Math.max(0, window.innerHeight - anchorBottom - gap - ARROW_SIZE - margin);
+    const below = pr.height > aboveSpace && belowSpace > aboveSpace;
+    const available = below ? belowSpace : aboveSpace;
+    if (content && pr.height > available) {
+        const chrome = pr.height - content.getBoundingClientRect().height;
+        content.style.maxHeight = `${Math.max(0, available - chrome)}px`;
+        content.style.overflowY = 'auto';
+        pr = popup.getBoundingClientRect();
     }
+    const top = below ? anchorBottom + gap + ARROW_SIZE : anchor.top - pr.height - gap - ARROW_SIZE;
 
     popup.style.left = `${left}px`;
     popup.style.top = `${top}px`;
@@ -395,12 +377,37 @@ function positionPopup(popup: HTMLDivElement, arrow: HTMLDivElement, word: DOMRe
     }
 }
 
+/** Hit-test slack for a subtitle line: 2px sideways, and vertically half the
+ *  row's leading (from the line's computed line-height), so the gap between two
+ *  wrapped rows still lands on the nearer row — as the old caret snap did. */
+function hitPadFor(line: HTMLElement): HitPad {
+    const lineHeight = parseFloat(getComputedStyle(line).lineHeight);
+    return { x: 2, y: 3, lineHeight: Number.isFinite(lineHeight) ? lineHeight : undefined };
+}
+
 /** Attaches a hover handler over subtitle text: boxes the word under the
  *  cursor and shows a daemon-backed dictionary popup for it. */
+/** How the tap panel pauses and resumes the video. Raw `video.pause()` /
+ *  `play()` is NOT it on Netflix: the player owns the element there, and the
+ *  binding routes both through the page script (`asbplayer-netflix-pause` /
+ *  `-play`) — asbplayer's own play/pause and gloss-hover's hold-the-line both
+ *  go through that pair for the same reason. */
+export interface SaviPlaybackControl {
+    pauseAlreadyOwned?(): boolean;
+    pause(): void;
+    play(): void;
+}
+
 /** The headline label of a dictionary result — the first gloss of the first
  *  sense (what the popup shows most prominently). '' when there's none (a
  *  kanji-only result still teaches, but there is no label to persist). */
 const firstDictGloss = (entries: SaviDictEntry[]): string => entries[0]?.senses?.[0]?.glosses?.[0] ?? '';
+
+export interface SaviHoverAdapter {
+    resolveLine(target: EventTarget | null, x: number, y: number): HTMLElement | null;
+    episodeId(): string | undefined;
+    playback(): Pick<HTMLMediaElement, 'paused' | 'pause' | 'play'> | null;
+}
 
 export class SaviHoverDictionary {
     // AI segmentations only — a rule-based fallback is never cached (see _segment).
@@ -410,21 +417,46 @@ export class SaviHoverDictionary {
     private _wordPanel: SaviWordPanel | null = null;
     private _panelOpen = false; // the tap study panel is up → keep the video paused
     private _pausedForPanel = false; // WE paused the video for the panel, so WE resume
-    private readonly _dictCache = new Map<string, SaviDictResponse>();
+    private readonly _dictCache = new Map<string, { result: SaviDictResponse; expiresAt: number }>();
+    private readonly _dictFlights = new Map<string, Promise<SaviDictResponse>>();
+    private _prefetchTimer: ReturnType<typeof setInterval> | undefined;
+    private _prefetching = false;
+    private _prefetchRetryAt = 0;
+    private _panelPlayback: Pick<HTMLMediaElement, 'paused' | 'pause' | 'play'> | null = null;
+    private _panelEpisode: string | undefined;
+    private _lifecycle = 0;
     private _popup: HTMLDivElement | null = null;
     private _popupContent: HTMLDivElement | null = null;
     private _arrow: HTMLDivElement | null = null;
-    private _highlight: HTMLDivElement | null = null;
-    /** The subtitle line element the highlight box currently sits on. Moves
-     *  within it glide; a move to any other line snaps. See _highlightRect. */
+    /** One outline per row the boxed word occupies (a wrapped word has two);
+     *  extras beyond the current word stay hidden. */
+    private _highlights: HTMLDivElement[] = [];
+    /** The subtitle line element the highlight box currently sits on, and the
+     *  row (top edge) it is on. Moves along that row glide; a move to any other
+     *  row or line snaps. See _highlightBoxes. */
     private _highlightLine: HTMLElement | null = null;
-    private _highlightRow: { top: number; height: number } | null = null;
+    /** The WORD the visuals are anchored to (line element + char span + which
+     *  of its row fragments the cursor was on), so the boxes and popup can
+     *  follow it when the page moves it. The geometry measured at hover time
+     *  goes stale in seconds on Netflix: hovering pauses the video, the player
+     *  chrome fades a beat later, and the bottom-anchored subtitle block shifts
+     *  back down — leaving fixed-position boxes ringing empty pixels above the
+     *  word. The word's IDENTITY is stable; its position isn't. */
+    private _anchor: { line: HTMLElement; start: number; end: number; text: string; hitIndex: number } | null = null;
+    private _trackRaf: number | null = null;
+    /** The last glyph boxes applied to the visuals, to skip no-op writes per frame. */
+    private _lastBoxes: Box[] | null = null;
+    private _highlightTop: number | null = null;
     private _bridge: HTMLDivElement | null = null; // transparent gap-cover from word up to popup
+    /** Every body-level overlay and its top-layer bookkeeping, so all of them
+     *  can be re-hosted when fullscreen toggles (SV-44). */
+    private readonly _hosted = new Map<HTMLElement, { promoted: boolean; keep: Partial<CSSStyleDeclaration> }>();
+    /** The last mousemove landed on the popup or the bridge. */
+    private _pointerOnSurface = false;
     private _toastEl: HTMLDivElement | null = null; // standalone mine-result toast (outlives the popup)
     private _toastTimer: number | null = null;
     private _cursorLine: HTMLElement | null = null; // line we set cursor:pointer on
     private _currentTerm: string | null = null;
-    private _hoverTimer: ReturnType<typeof setTimeout> | undefined;
     private _hideTimer: ReturnType<typeof setTimeout> | undefined; // delayed hide, cancellable
     private _generation = 0; // bumps to cancel stale async work
     private _bound = false;
@@ -445,15 +477,35 @@ export class SaviHoverDictionary {
      *  was READ to tell a lookup from a cursor passing through.
      *  @param _onRetract the user MINED this word (added a card, or opened the
      *  study panel). That makes the reveal collection rather than failed
-     *  recall, so no dwell is claimed for it and the card is never lapsed. */
+     *  recall, so no dwell is claimed for it and the card is never lapsed.
+     *  @param _adapter a platform's own line/episode/playback resolution (Spotify).
+     *  @param _playbackControl the binding's Netflix-aware pause/play pair — see
+     *  {@link SaviPlaybackControl}. Absent → the media object itself. */
     constructor(
         private readonly _videoProvider: () => HTMLMediaElement | null = () => null,
         private readonly _subtitleProvider: () => SerializableSubtitle[] = () => [],
         private readonly _onReveal?: (lineText: string, word: string, gloss: string) => void,
         private readonly _onRevealEnd?: (lineText: string, word: string) => void,
         private readonly _onRetract?: (lineText: string, word: string) => void,
-        private readonly _resumePlayback?: () => void
+        private readonly _adapter?: SaviHoverAdapter,
+        private readonly _playbackControl?: SaviPlaybackControl
     ) {}
+
+    private _episodeId() {
+        return this._adapter ? this._adapter.episodeId() : deriveEpisodeId(location.href, document.title);
+    }
+    private _playback() {
+        return this._adapter ? this._adapter.playback() : this._videoProvider();
+    }
+    private _resolveLine(target: EventTarget | null, x: number, y: number) {
+        return this._adapter ? this._adapter.resolveLine(target, x, y) : lineElement(target);
+    }
+
+    /** A platform control superseded Savi's pause ownership. */
+    cancelPlaybackResume() {
+        this._pausedForPanel = false;
+        this._panelPlayback = null;
+    }
 
     /** The reveal currently on screen, so its dwell can be closed when the
      *  popup or panel goes away. */
@@ -481,19 +533,34 @@ export class SaviHoverDictionary {
         this._bound = true;
         document.addEventListener('mousemove', this._onMouseMove, true);
         document.addEventListener('click', this._onClick, true);
+        this._prefetchTimer = setInterval(() => void this._prefetch(), 500);
+        void this._prefetch();
+        document.addEventListener('fullscreenchange', this._onFullscreenChange);
     }
 
     stop() {
+        this._lifecycle++;
         this._endReveal();
         if (!this._bound) return;
         this._bound = false;
+        clearInterval(this._prefetchTimer);
+        this._prefetchTimer = undefined;
         document.removeEventListener('mousemove', this._onMouseMove, true);
+        if (this._mouseRaf !== undefined) cancelAnimationFrame(this._mouseRaf);
+        this._mouseRaf = undefined;
+        this._pendingMouse = undefined;
         document.removeEventListener('click', this._onClick, true);
+        document.removeEventListener('fullscreenchange', this._onFullscreenChange);
         this._clear();
         this._panelOpen = false;
         this._pausedForPanel = false;
+        this._panelPlayback = null;
         this._wordPanel?.destroy();
         this._wordPanel = null;
+    }
+
+    get panelOpen(): boolean {
+        return this._panelOpen;
     }
 
     /** True when (x, y) is over savi's own hover surfaces — the dictionary popup
@@ -504,22 +571,49 @@ export class SaviHoverDictionary {
         if (this._panelOpen) {
             return true; // study panel up — tell the binding to keep the video paused
         }
+        if (this._pointerOnSurface) {
+            // What the last mousemove actually targeted. elementFromPoint below
+            // does not report top-layer elements, which is where the popup lives
+            // over a bare fullscreen video (SV-44).
+            return true;
+        }
         const el = document.elementFromPoint(x, y);
         if (!(el instanceof Node)) return false;
-        return (!!this._popup && this._popup.contains(el)) || (!!this._bridge && this._bridge.contains(el));
+        return (!!this._popup && this._popup.contains(el)) || this._isOverBridge(x, y);
     }
 
+    private _isOverBridge(x: number, y: number): boolean {
+        if (!this._bridge || this._bridge.style.display === 'none') return false;
+        const rect = this._bridge.getBoundingClientRect();
+        return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    }
+
+    private _mouseRaf: number | undefined;
+    private _pendingMouse: MouseEvent | undefined;
     private _onMouseMove = (event: MouseEvent) => {
-        const line = lineElement(event.target);
+        // Binding pause ownership reads this during the same event. Keep the
+        // cheap top-layer target check synchronous; defer token/layout work.
+        this._pointerOnSurface = !!this._popup && event.target instanceof Node && this._popup.contains(event.target);
+        this._pendingMouse = event;
+        if (this._mouseRaf !== undefined) return;
+        this._mouseRaf = requestAnimationFrame(() => {
+            this._mouseRaf = undefined;
+            const latest = this._pendingMouse;
+            this._pendingMouse = undefined;
+            if (latest && this._bound) this._handleMouseMove(latest);
+        });
+    };
+
+    private _handleMouseMove = (event: MouseEvent) => {
+        const line = this._resolveLine(event.target, event.clientX, event.clientY);
         if (!line) {
             const target = event.target;
             const onPopup = !!this._popup && target instanceof Node && this._popup.contains(target);
-            const onBridge = target === this._bridge;
+            const onBridge = this._isOverBridge(event.clientX, event.clientY);
+            this._pointerOnSurface = onPopup || onBridge;
             if (onPopup || onBridge) {
-                // On the popup, or the invisible bridge spanning the gap up to it
-                // — keep things up so the buttons stay reachable. Travelling the
-                // bridge is what stops the OTHER subtitle line (which sits in that
-                // gap for a bottom-line word) from stealing the hover.
+                // Empty space in the gap keeps the popup reachable. Actual text
+                // resolves above and takes priority, allowing direct line-to-line hover.
                 this._cancelHide();
                 return;
             }
@@ -528,11 +622,12 @@ export class SaviHoverDictionary {
             this._scheduleHide();
             return;
         }
-        // Back on a subtitle line — cancel any pending hide.
-        this._cancelHide();
+        // On a subtitle line. A pending hide is cancelled only once a word is
+        // actually hit (_applyTokens): roaming the translation line or a cue's
+        // punctuation is leaving, as far as the popup is concerned.
+        this._pointerOnSurface = false;
         const { clientX, clientY } = event;
-        clearTimeout(this._hoverTimer);
-        this._hoverTimer = setTimeout(() => void this._handleHover(line, clientX, clientY), HOVER_DEBOUNCE_MS);
+        void this._handleHover(line, clientX, clientY);
     };
 
     private _scheduleHide() {
@@ -553,56 +648,80 @@ export class SaviHoverDictionary {
     private async _handleHover(line: HTMLElement, x: number, y: number) {
         const generation = ++this._generation;
         const text = (line.textContent ?? '').replace(/\s+$/, '');
-        const offset = caretOffsetWithin(line, x, y);
-        if (offset === null || !text || !JAPANESE.test(text)) {
-            this._clear();
+        if (!text || !JAPANESE.test(text)) {
+            // The translation line: leaving, as far as the popup is concerned —
+            // the same grace as leaving into the video, not an instant blink-off.
+            this._scheduleHide();
             return;
         }
-        // Hover is purely rule-based — instant, and never touches the LLM. The AI
-        // in-context read lives in the tap panel (_openWordDetail), so a slow or
-        // flaky provider can't delay or break the hover popup.
-        const tokens = await this._tokenize(text);
-        if (generation !== this._generation) {
-            return; // a newer hover (or a clear) superseded this one
+        // Prepared words render in this event. Cold lookups use the local
+        // tokenizer/dictionary; the hover path never calls an LLM.
+        try {
+            const available = this._tokenize(text);
+            const tokens = Array.isArray(available) ? available : await available;
+            if (generation !== this._generation) return;
+            await this._applyTokens(line, text, x, y, tokens, generation);
+        } catch {
+            if (generation === this._generation) this._clear();
         }
-        await this._applyTokens(line, text, offset, x, y, tokens, generation);
     }
 
-    /** Box the token at `offset` and show its rule-based dictionary popup. */
+    /** Box the word under (x, y) and show its rule-based dictionary popup. */
     private async _applyTokens(
         line: HTMLElement,
         text: string,
-        offset: number,
         x: number,
         y: number,
         tokens: SaviToken[],
         generation: number
     ) {
-        const span = tokenSpanAtOffset(tokens, offset);
+        // By geometry, not by caret: the word whose glyph boxes contain the
+        // cursor (hit-test.ts says what the caret got wrong).
+        const span = tokenSpanAtPoint(line, tokens, x, y, hitPadFor(line));
         if (!span || !JAPANESE.test(span.token.text)) {
-            this._clear(); // between words / on whitespace / punctuation
+            // Between words, on punctuation, in a row's padding: the cursor is
+            // usually on its way to the next word or up to the popup, so the last
+            // word's box and popup linger through the grace instead of blinking
+            // off at every 「(」 — the same grace as leaving the line.
+            this._scheduleHide();
             return;
         }
+        this._cancelHide();
 
         // Box the word under the cursor whether or not it resolves to an entry
-        // — every word gets the outline, like Language Reactor.
-        const range = rangeForCharSpan(line, span.start, span.end);
-        const wordRect = range ? range.getBoundingClientRect() : null;
-        if (wordRect && (wordRect.width > 0 || wordRect.height > 0)) {
-            this._highlightRect(line, wordRect);
-        } else {
-            this._hideHighlight();
-        }
+        // — every word gets the outline, like Language Reactor. One box per row
+        // the word occupies, so a word that wraps is boxed on both rows rather
+        // than by one box spanning them. Anchor by identity and keep following
+        // it: if the page moves the word (chrome fade, subtitle reflow), the
+        // visuals move WITH it.
+        const hitIndex = Math.max(0, span.boxes.indexOf(span.hit));
+        this._anchor = { line, start: span.start, end: span.end, text: line.textContent ?? '', hitIndex };
+        this._highlightBoxes(line, span.boxes);
+        this._startTracking();
 
         // Look up the dictionary form — fall back to the surface so words without
         // a lemma (しかし, そこ, 東京) get defined instead of skipped.
         const term = lookupTermFor(span.token);
         if (term === this._currentTerm) {
-            return; // already showing this word's definition
+            // The same word can occur elsewhere in the cue — or this one moved.
+            // Its definition is already on screen; re-aim the popup and bridge
+            // at where it is now.
+            this._aimPopup(line, span.boxes, hitIndex);
+            return;
         }
-        const result = await this._lookupDict(term);
+        const available = this._lookupDict(term);
+        const result = available instanceof Promise ? await available : available;
         if (generation !== this._generation) {
             return;
+        }
+        // Layout can change while the dictionary request is in flight.
+        const current = this._anchorBoxes();
+        if (!current) {
+            this._clear();
+            return;
+        }
+        if (!boxesEqual(current, this._lastBoxes)) {
+            this._placeHighlight(line, current, true);
         }
         // Show the popup when there's anything useful — a definition OR just a
         // kanji breakdown (so even an unknown compound still teaches its kanji).
@@ -619,25 +738,60 @@ export class SaviHoverDictionary {
                 result.entries,
                 result.kanji,
                 (button) => void this._mine(text, span.token, term, button),
-                () => void this._openWordDetail(text, offset)
+                () => void this._openWordDetail(text, span)
             )
         );
         popup.style.display = 'block';
         // The word's meaning is now on screen — a hover_glossed encounter with
         // the shown label (SV-20). Kanji-only results reveal no label ('').
         this._noteReveal(text, span.token.text, firstDictGloss(result.entries));
-        // Anchor to the word so the arrow points at it; fall back to the cursor.
-        const anchor = wordRect ?? new DOMRect(x, y, 0, 0);
-        positionPopup(popup, this._arrow!, anchor);
-        // Lay the invisible bridge over the gap so the path to the popup never
-        // crosses (and triggers) the other subtitle line.
+        this._aimPopup(line, current, hitIndex);
+    }
+
+    /** Aim the popup and its bridge at row fragment `hitIndex` of `boxes` — the
+     *  one the cursor is on — above or below the whole cue (see positionPopup).
+     *  A no-op while the popup is hidden. */
+    private _aimPopup(line: HTMLElement, boxes: Box[], hitIndex: number) {
+        if (!this._popup || this._popup.style.display === 'none') return;
+        const hit = boxes[Math.min(hitIndex, boxes.length - 1)];
+        const anchor = popupAnchor(hit, textExtent(line));
+        positionPopup(this._popup, this._arrow!, anchor, hit.height);
         this._positionBridge(anchor);
     }
 
-    private _tokenize(text: string): Promise<SaviToken[]> {
-        // Unavailable tokenization clears the previous hover rather than
-        // leaving stale UI behind through an unhandled async rejection.
-        return subtitleTokens.get(LANG, text).catch(() => []);
+    private _tokenize(text: string): SaviToken[] | Promise<SaviToken[]> {
+        return subtitleTokens.peek(LANG, text) ?? subtitleTokens.get(LANG, text);
+    }
+
+    /** Warm at most two primary cues within five seconds of the playhead.
+     *  Sequential requests bound background load; hover shares their cache and
+     *  in-flight requests. Preparation never displays or records a reveal. */
+    private async _prefetch() {
+        if (!this._bound || this._prefetching || Date.now() < this._prefetchRetryAt) return;
+        const video = this._videoProvider();
+        if (!video || !Number.isFinite(video.currentTime)) return;
+        const now = video.currentTime * 1000;
+        const cues = this._subtitleProvider()
+            .filter((cue) => cue.track === 0 && cue.end >= now && cue.start <= now + 5000 && JAPANESE.test(cue.text))
+            .sort((a, b) => a.start - b.start)
+            .slice(0, 2);
+        this._prefetching = true;
+        try {
+            for (const cue of cues) {
+                if (!this._bound) return;
+                const tokens = await this._tokenize(cue.text.replace(/\s+$/, ''));
+                const terms = new Set(tokens.filter((token) => JAPANESE.test(token.text)).map(lookupTermFor));
+                for (const term of terms) {
+                    if (!this._bound) return;
+                    await this._lookupDict(term);
+                }
+            }
+        } catch {
+            // Offline/unavailable: hover can retry, background work backs off.
+            this._prefetchRetryAt = Date.now() + 5000;
+        } finally {
+            this._prefetching = false;
+        }
     }
 
     /** AI segmentation for a line (cached). `tokens` is null when the daemon fell
@@ -651,7 +805,8 @@ export class SaviHoverDictionary {
      *  cached null and keep telling them to sign in, right under an explanation
      *  section that just succeeded. */
     private async _segment(text: string): Promise<{ tokens: SaviToken[] | null; unavailable?: SaviAiUnavailable }> {
-        const cached = this._segmentCache.get(text);
+        const cacheKey = this._adapter ? `${this._episodeId() ?? ''}\u0000${text}` : text;
+        const cached = this._segmentCache.get(cacheKey);
         if (cached !== undefined) {
             return { tokens: cached };
         }
@@ -662,7 +817,7 @@ export class SaviHoverDictionary {
             text,
             prevLines,
             nextLines,
-            episodeId: deriveEpisodeId(location.href, document.title),
+            episodeId: this._episodeId(),
         });
         if (!res.ai || res.tokens.length === 0) {
             return { tokens: null, unavailable: res.unavailable };
@@ -671,7 +826,7 @@ export class SaviHoverDictionary {
             const oldest = this._segmentCache.keys().next().value;
             if (oldest !== undefined) this._segmentCache.delete(oldest);
         }
-        this._segmentCache.set(text, res.tokens);
+        this._segmentCache.set(cacheKey, res.tokens);
         return { tokens: res.tokens };
     }
 
@@ -687,7 +842,7 @@ export class SaviHoverDictionary {
         term: string,
         reading?: string
     ): Promise<{ explanation: string | null; unavailable?: SaviAiUnavailable }> {
-        const cacheKey = `${term}\u0000${text}`;
+        const cacheKey = `${this._adapter ? (this._episodeId() ?? '') : ''}\u0000${term}\u0000${text}`;
         const cached = this._explainCache.get(cacheKey);
         if (cached !== undefined) {
             return { explanation: cached };
@@ -701,7 +856,7 @@ export class SaviHoverDictionary {
             text,
             prevLines,
             nextLines,
-            episodeId: deriveEpisodeId(location.href, document.title),
+            episodeId: this._episodeId(),
         });
         const explanation = res.explanation ?? null;
         if (explanation === null) {
@@ -747,33 +902,51 @@ export class SaviHoverDictionary {
 
     /** Tap handler: open the study panel for a Japanese subtitle word. */
     private _onClick = (event: MouseEvent) => {
-        const line = lineElement(event.target);
+        const line = this._resolveLine(event.target, event.clientX, event.clientY);
         if (!line) {
             return; // not on a subtitle — let the click through (video controls, etc.)
         }
         const text = (line.textContent ?? '').replace(/\s+$/, '');
-        const offset = caretOffsetWithin(line, event.clientX, event.clientY);
-        if (offset === null || !text || !JAPANESE.test(text)) {
+        if (!text || !JAPANESE.test(text)) {
             return;
         }
         // Swallow the tap so it doesn't also toggle the video's play/pause.
         event.preventDefault();
         event.stopPropagation();
-        void this._openWordDetail(text, offset);
+        void this._openWordDetailAt(line, text, event.clientX, event.clientY);
     };
 
-    /** Open the tap panel for the word at `offset`: full dictionary entry + kanji
+    /** The study panel for the word under (x, y) — the same geometric hit-test
+     *  as the hover, so a tap opens the word the box is on. Nothing opens on
+     *  punctuation or in the line's padding. */
+    private async _openWordDetailAt(line: HTMLElement, text: string, x: number, y: number) {
+        const lifecycle = this._lifecycle;
+        const episode = this._episodeId();
+        try {
+            const tokens = await this._tokenize(text);
+            if (lifecycle !== this._lifecycle || episode !== this._episodeId()) return;
+            const span = tokenSpanAtPoint(line, tokens, x, y, hitPadFor(line));
+            if (span) await this._openWordDetail(text, span);
+        } catch {
+            if (lifecycle !== this._lifecycle || episode !== this._episodeId()) return;
+            this._clear();
+            this._toast('Dictionary unavailable. Please try again.', 'warn');
+        }
+    }
+
+    /** Open the tap panel for `span`'s word: full dictionary entry + kanji
      *  immediately, then the AI in-context reading + whole-line breakdown fetched
      *  on demand. This is the ONLY place the segmentation LLM runs, so a slow or
      *  failed call only ever affects this panel — never the hover popup. */
-    private async _openWordDetail(text: string, offset: number) {
-        const tokens = await this._tokenize(text);
-        const span = tokenSpanAtOffset(tokens, offset);
-        if (!span || !JAPANESE.test(span.token.text)) {
+    private async _openWordDetail(text: string, span: TokenSpan) {
+        const lifecycle = this._lifecycle;
+        const episode = this._episodeId();
+        if (!JAPANESE.test(span.token.text)) {
             return;
         }
         const term = lookupTermFor(span.token);
         const dict = await this._lookupDict(term);
+        if (lifecycle !== this._lifecycle || episode !== this._episodeId()) return;
         this._hidePopup(); // the small hover popup gives way to the full panel
         // Opening the study panel is MINING intent, not a failure to recall —
         // the panel is where the "+ Add to Anki" button lives. Retract before
@@ -797,10 +970,12 @@ export class SaviHoverDictionary {
         // (isOverHoverSurface returns true while _panelOpen, so the binding's
         // hover-resume can't fire; we resume on close only when WE were the pauser.)
         this._panelOpen = true;
-        const video = this._videoProvider();
-        if (video && !video.paused) {
-            video.pause();
+        const video = this._playback();
+        if (video && !video.paused && !this._playbackControl?.pauseAlreadyOwned?.()) {
+            this._pauseVideo(video);
             this._pausedForPanel = true;
+            this._panelPlayback = video;
+            this._panelEpisode = episode;
         }
         // Make sure the daemon has the whole-episode transcript (once per episode) so
         // the AI explanation + segmentation can ground in the episode gist — not just
@@ -809,10 +984,11 @@ export class SaviHoverDictionary {
         // Skipped entirely when the page has no stable id yet — grounding the
         // AI in an episode we cannot name would file the transcript under a
         // throwaway id.
-        const transcriptEpisodeId = deriveEpisodeId(location.href, document.title);
+        const transcriptEpisodeId = this._episodeId();
         if (transcriptEpisodeId !== undefined) {
             await this._maybeSendTranscript(transcriptEpisodeId).catch(() => {});
         }
+        if (lifecycle !== this._lifecycle || episode !== this._episodeId()) return;
         // AI in-context — fired ONLY here, on a deliberate tap. Far fewer calls than
         // per-hover (so the providers stop rate-limiting), and a slow/failed call
         // degrades to a graceful "unavailable" inside the panel.
@@ -820,7 +996,7 @@ export class SaviHoverDictionary {
             .then(({ tokens: aiTokens, unavailable }) => {
                 let featured: WordContext | null = null;
                 if (aiTokens) {
-                    const aiSpan = tokenSpanAtOffset(aiTokens, offset);
+                    const aiSpan = tokenSpanAtOffset(aiTokens, span.start);
                     if (aiSpan) {
                         featured = { gloss: aiSpan.token.gloss, grammar: aiSpan.token.grammar };
                     }
@@ -861,12 +1037,30 @@ export class SaviHoverDictionary {
         this._panelOpen = false;
         if (this._pausedForPanel) {
             this._pausedForPanel = false;
-            if (this._resumePlayback) {
-                this._resumePlayback();
-            } else {
-                const video = this._videoProvider();
-                if (video) void video.play().catch(() => {});
+            const video = this._playback();
+            if (video && video === this._panelPlayback && this._episodeId() === this._panelEpisode && video.paused) {
+                this._playVideo(video);
             }
+            this._panelPlayback = null;
+        }
+    }
+
+    /** Through the binding's pair when it gave us one and no adapter owns
+     *  playback (Spotify's does) — on Netflix a raw `video.pause()`/`play()`
+     *  fights the player — else the media object itself. */
+    private _pauseVideo(media: Pick<HTMLMediaElement, 'pause'>) {
+        if (this._playbackControl && !this._adapter) {
+            this._playbackControl.pause();
+        } else {
+            media.pause();
+        }
+    }
+
+    private _playVideo(media: Pick<HTMLMediaElement, 'play'>) {
+        if (this._playbackControl && !this._adapter) {
+            this._playbackControl.play();
+        } else {
+            void media.play().catch(() => {});
         }
     }
 
@@ -886,7 +1080,7 @@ export class SaviHoverDictionary {
         button.disabled = true;
         button.textContent = 'Adding…';
         try {
-            const episodeId = deriveEpisodeId(location.href, document.title);
+            const episodeId = this._episodeId();
             if (episodeId === undefined) {
                 button.textContent = 'Not ready';
                 return;
@@ -999,7 +1193,7 @@ export class SaviHoverDictionary {
     /** Hide the popup / highlight / bridge for a clean screenshot; returns a
      *  restore fn. Uses `visibility` (no reflow) so positions are preserved. */
     private _hideForCapture(): () => void {
-        const els = [this._popup, this._highlight, this._bridge].filter((e): e is HTMLDivElement => e !== null);
+        const els = [this._popup, ...this._highlights, this._bridge].filter((e): e is HTMLDivElement => e !== null);
         const prev = els.map((e) => e.style.visibility);
         els.forEach((e) => {
             e.style.visibility = 'hidden';
@@ -1037,7 +1231,10 @@ export class SaviHoverDictionary {
     }
 
     private _ensureToast(): HTMLDivElement {
-        if (this._toastEl) return this._toastEl;
+        if (this._toastEl) {
+            this._host(this._toastEl, TOAST_KEEP);
+            return this._toastEl;
+        }
         const el = document.createElement('div');
         el.className = 'savi-toast';
         Object.assign(el.style, {
@@ -1058,66 +1255,60 @@ export class SaviHoverDictionary {
             maxWidth: '80vw',
             textAlign: 'center',
         });
-        document.body.appendChild(el);
         this._toastEl = el;
+        this._host(el, TOAST_KEEP);
         return el;
     }
 
-    private async _lookupDict(term: string): Promise<SaviDictResponse> {
+    private _lookupDict(term: string): SaviDictResponse | Promise<SaviDictResponse> {
         const cached = this._dictCache.get(term);
-        if (cached) return cached; // re-hovers / common words are instant
-        const res = await sendToBackground<SaviDictResponse>({ command: 'savi-dict', lang: LANG, term });
-        const result: SaviDictResponse = { entries: res.entries ?? [], kanji: res.kanji ?? [] };
-        if (this._dictCache.size >= DICT_CACHE_MAX) {
-            const oldest = this._dictCache.keys().next().value;
-            if (oldest !== undefined) this._dictCache.delete(oldest);
-        }
-        this._dictCache.set(term, result);
-        return result;
+        if (cached && cached.expiresAt > Date.now()) return cached.result;
+        const flight = this._dictFlights.get(term);
+        if (flight) return flight;
+        const pending = sendToBackground<SaviDictResponse>({ command: 'savi-dict', lang: LANG, term })
+            .then((res) => {
+                const result: SaviDictResponse = { entries: res.entries ?? [], kanji: res.kanji ?? [] };
+                if (this._dictCache.size >= DICT_CACHE_MAX) {
+                    const oldest = this._dictCache.keys().next().value;
+                    if (oldest !== undefined) this._dictCache.delete(oldest);
+                }
+                // The background also returns an empty result when offline.
+                // Retry misses shortly instead of caching an outage indefinitely.
+                const expiresAt = result.entries.length || result.kanji.length ? Infinity : Date.now() + 5000;
+                this._dictCache.set(term, { result, expiresAt });
+                return result;
+            })
+            .finally(() => this._dictFlights.delete(term));
+        this._dictFlights.set(term, pending);
+        return pending;
     }
 
-    private _highlightRect(line: HTMLElement, rect: DOMRect) {
-        // Japanese cues carry letter-spacing, which the word's rect includes as
-        // trailing space on the right — drop it so the box ends at the last
-        // glyph instead of reaching into the next word. Small horizontal room,
-        // a touch more vertical.
-        const trailing = parseFloat(getComputedStyle(line).letterSpacing) || 0;
-        const padX = 1;
-        const padY = 3;
-        const el = this._ensureHighlight();
+    /** Outline the word's glyph rows — one box per row it occupies. */
+    private _highlightBoxes(line: HTMLElement, boxes: Box[]) {
+        if (boxes.length === 0) {
+            this._hideHighlight();
+            return;
+        }
         // The box GLIDES between words (60ms transition on left/top/width/height)
-        // so it reads as one cursor sliding along a line. That's right within a
-        // line and wrong across lines: hopping from a word on the Japanese line
-        // to a word on the English line beneath — or to the next cue's line
-        // after the previous one is gone — slid the box diagonally across the
-        // video, which reads as the subtitle scrolling. Same story when the box
-        // was last left on some far-away word and reappears here. Glide only
-        // when staying on the same visible row of the same line element;
-        // a single cue can wrap into multiple rows. Restore the transition
-        // after a style flush so the NEXT within-row move glides.
-        const previousRow = this._highlightRow;
-        const sameLine =
+        // so it reads as one cursor sliding along a row. That's right within a
+        // row and wrong anywhere else: hopping from a word on the Japanese line
+        // to a word on the English line beneath, to the next cue's line after
+        // the previous one is gone, or to the other row of the same wrapped cue
+        // slid the box diagonally across the video, which reads as the subtitle
+        // scrolling. Same story when the box was last left on some far-away word
+        // and reappears here. Glide only when a single box stays on the same row
+        // of the same line element; otherwise snap, and re-enable the transition
+        // on the next frame so the NEXT within-row move glides.
+        const first = this._highlights[0];
+        const sameRow =
             this._highlightLine === line &&
-            el.style.display !== 'none' &&
-            previousRow !== null &&
-            Math.abs(rect.top - previousRow.top) < Math.min(rect.height, previousRow.height) / 2;
-        if (!sameLine) {
-            el.style.transition = 'none';
-        }
-        this._highlightLine = line;
-        this._highlightRow = { top: rect.top, height: rect.height };
-        el.style.left = `${rect.left - padX}px`;
-        el.style.top = `${rect.top - padY}px`;
-        el.style.width = `${Math.max(0, rect.width - trailing + padX * 2)}px`;
-        el.style.height = `${rect.height + padY * 2}px`;
-        el.style.display = 'block';
-        if (!sameLine) {
-            // Force the style flush at the snapped position before restoring
-            // the transition, or the browser coalesces both writes and glides
-            // anyway.
-            void el.offsetWidth;
-            el.style.transition = HIGHLIGHT_STYLE.transition ?? '';
-        }
+            this._highlightTop !== null &&
+            first !== undefined &&
+            first.style.display !== 'none' &&
+            boxes.length === 1 &&
+            this._lastBoxes?.length === 1 &&
+            Math.abs(boxes[0].top - this._highlightTop) < Math.min(boxes[0].height, this._lastBoxes[0].height) / 2;
+        this._placeHighlight(line, boxes, !sameRow);
         // The subtitle container forces cursor:text; signal the word is
         // clickable with a pointer while it's boxed.
         if (this._cursorLine !== line) {
@@ -1126,6 +1317,95 @@ export class SaviHoverDictionary {
             this._cursorLine = line;
         }
     }
+
+    /** Write the boxes' geometry, one outline per row. `snap` suppresses the
+     *  glide for this placement (cross-row hops, and the anchor tracker
+     *  following a layout shift — gliding there reads as the box chasing the
+     *  subtitle). */
+    private _placeHighlight(line: HTMLElement, boxes: Box[], snap: boolean) {
+        // Japanese cues carry letter-spacing, which each row's box includes as
+        // trailing space on the right — drop it so the box ends at the last
+        // glyph instead of reaching into the next word. Small horizontal room,
+        // a touch more vertical.
+        const trailing = parseFloat(getComputedStyle(line).letterSpacing) || 0;
+        const shown = highlightBoxes(boxes, trailing);
+        shown.forEach((box, i) => {
+            const el = this._ensureHighlight(i);
+            const snapThis = snap || i > 0;
+            if (snapThis) {
+                el.style.transition = 'none';
+            }
+            el.style.left = `${box.left}px`;
+            el.style.top = `${box.top}px`;
+            el.style.width = `${box.width}px`;
+            el.style.height = `${box.height}px`;
+            el.style.display = 'block';
+            if (snapThis) {
+                // Force the style flush at the snapped position before restoring
+                // the transition, or the browser coalesces both writes and glides
+                // anyway.
+                void el.offsetWidth;
+                el.style.transition = HIGHLIGHT_STYLE.transition ?? '';
+            }
+        });
+        for (const el of this._highlights.slice(shown.length)) {
+            el.style.display = 'none';
+        }
+        this._highlightLine = line;
+        this._highlightTop = boxes[0]?.top ?? null;
+        this._lastBoxes = boxes.map((box) => ({ ...box }));
+    }
+
+    // ── Anchor tracking ─────────────────────────────────────────────────────
+    // While the highlight is visible, re-measure the anchored word every frame
+    // and move the visuals when the PAGE moved the word. The classic trigger:
+    // hover pauses the video, Netflix's control chrome fades out a couple of
+    // seconds later, and the bottom-anchored subtitle block drops back down —
+    // with a one-shot rect, the box and popup stayed floating where the word
+    // USED to be. Measure only while visible; write styles only on change.
+
+    private _startTracking() {
+        if (this._trackRaf === null) {
+            this._trackRaf = requestAnimationFrame(this._trackTick);
+        }
+    }
+
+    private _stopTracking() {
+        if (this._trackRaf !== null) {
+            cancelAnimationFrame(this._trackRaf);
+            this._trackRaf = null;
+        }
+        this._anchor = null;
+        this._lastBoxes = null;
+    }
+
+    /** The anchored word's glyph boxes as laid out NOW — null once the cue is
+     *  gone, replaced, or no longer laid out. */
+    private _anchorBoxes(): Box[] | null {
+        const anchor = this._anchor;
+        if (!anchor || !anchor.line.isConnected || anchor.line.textContent !== anchor.text) {
+            return null;
+        }
+        const boxes = fragmentBoxes(anchor.line, anchor.start, anchor.end);
+        return boxes.length > 0 ? boxes : null;
+    }
+
+    private _trackTick = () => {
+        this._trackRaf = null;
+        const anchor = this._anchor;
+        if (!anchor) return;
+        const boxes = this._anchorBoxes();
+        if (!boxes) {
+            // A replaced, removed or hidden cue no longer anchors this lookup.
+            this._clear();
+            return;
+        }
+        if (!boxesEqual(boxes, this._lastBoxes)) {
+            this._placeHighlight(anchor.line, boxes, true);
+            this._aimPopup(anchor.line, boxes, anchor.hitIndex);
+        }
+        this._startTracking();
+    };
 
     private _clear() {
         this._cancelHide();
@@ -1136,15 +1416,17 @@ export class SaviHoverDictionary {
     private _hidePopup() {
         this._endReveal();
         this._currentTerm = null;
+        this._pointerOnSurface = false;
         this._generation++;
         if (this._popup) this._popup.style.display = 'none';
         if (this._bridge) this._bridge.style.display = 'none';
     }
 
     private _hideHighlight() {
-        if (this._highlight) this._highlight.style.display = 'none';
+        this._stopTracking();
+        for (const el of this._highlights) el.style.display = 'none';
         this._highlightLine = null;
-        this._highlightRow = null;
+        this._highlightTop = null;
         if (this._cursorLine) {
             this._cursorLine.style.cursor = '';
             this._cursorLine = null;
@@ -1152,17 +1434,20 @@ export class SaviHoverDictionary {
     }
 
     private _ensurePopup(): HTMLDivElement {
-        if (this._popup) return this._popup;
+        if (this._popup) {
+            this._host(this._popup, POPUP_KEEP);
+            return this._popup;
+        }
         const popup = document.createElement('div');
         popup.className = 'savi-dict-popup';
         Object.assign(popup.style, POPUP_STYLE);
         // Keep it alive while the cursor is on the popup itself.
         popup.addEventListener('mouseenter', () => {
-            clearTimeout(this._hoverTimer);
             this._cancelHide();
         });
 
         const content = document.createElement('div');
+        content.dataset.saviPopupContent = '';
         popup.appendChild(content);
 
         // Triangle that points from the popup to the word (border colors set in
@@ -1177,56 +1462,88 @@ export class SaviHoverDictionary {
         });
         popup.appendChild(arrow);
 
-        document.body.appendChild(popup);
         this._popup = popup;
         this._popupContent = content;
         this._arrow = arrow;
+        this._host(popup, POPUP_KEEP);
         return popup;
     }
 
-    private _ensureHighlight(): HTMLDivElement {
-        if (this._highlight) return this._highlight;
-        const el = document.createElement('div');
-        el.className = 'savi-dict-highlight';
-        Object.assign(el.style, HIGHLIGHT_STYLE);
-        document.body.appendChild(el);
-        this._highlight = el;
-        return el;
+    /** Keep a body-level overlay paintable under the current fullscreen state
+     *  (SV-44): inside the fullscreen element on streaming sites, in the top
+     *  layer over a bare fullscreen video. Fullscreen renders only the
+     *  fullscreened element's subtree, so a body-level popup exists, gets
+     *  positioned, and is never painted — which is how the whole hover
+     *  dictionary went invisible the moment the player went fullscreen, long
+     *  after line detection there was fixed. Runs on every show, so an overlay
+     *  created windowed follows the player in. */
+    private _host(el: HTMLElement, keep: Partial<CSSStyleDeclaration>) {
+        const hosted = this._hosted.get(el) ?? { promoted: false, keep };
+        hosted.promoted = hostOverlay(el, hosted.promoted, keep);
+        this._hosted.set(el, hosted);
+    }
+
+    /** Fullscreen toggled: whatever the hover had up is anchored to a layout
+     *  that no longer exists — take it down — and every overlay moves into or
+     *  out of the fullscreen element (or the top layer). The tap panel stays
+     *  up across the toggle, re-hosted: it paused the video and must remain
+     *  dismissable. */
+    private _onFullscreenChange = () => {
+        this._clear();
+        this._hosted.forEach((hosted, el) => {
+            hosted.promoted = hostOverlay(el, hosted.promoted, hosted.keep);
+        });
+        this._wordPanel?.rehost();
+    };
+
+    /** The `i`th outline box, created on demand (one per row of the boxed word). */
+    private _ensureHighlight(i: number): HTMLDivElement {
+        while (this._highlights.length <= i) {
+            const el = document.createElement('div');
+            el.className = 'savi-dict-highlight';
+            Object.assign(el.style, HIGHLIGHT_STYLE);
+            this._highlights.push(el);
+        }
+        this._host(this._highlights[i], HIGHLIGHT_KEEP);
+        return this._highlights[i];
     }
 
     private _ensureBridge(): HTMLDivElement {
-        if (this._bridge) return this._bridge;
+        if (this._bridge) {
+            this._host(this._bridge, {});
+            return this._bridge;
+        }
         const el = document.createElement('div');
         el.className = 'savi-dict-bridge';
         Object.assign(el.style, {
             position: 'fixed',
-            zIndex: '2147483646', // just below the popup, above the subtitles
-            pointerEvents: 'auto',
+            zIndex: '2147483646', // geometry only; underlying words remain interactive
+            pointerEvents: 'none',
             background: 'transparent',
+            padding: '0',
             display: 'none',
         });
-        document.body.appendChild(el);
         this._bridge = el;
+        this._host(el, {});
         return el;
     }
 
-    // Cover the gap between the hovered word and its popup with a transparent,
-    // interactive strip. The cursor travels over this on its way to the popup,
-    // and `_onMouseMove` treats the bridge as "on the popup" — so reaching the
-    // buttons never crosses the OTHER subtitle line that sits in that gap for a
-    // bottom-line word. Geometry-driven, so it needs no hover timing.
-    private _positionBridge(word: DOMRect) {
+    // Geometry-only corridor keeps the popup open across blank space without
+    // intercepting hover or clicks on neighboring subtitle lines. Spans from
+    // the hovered CUE (the anchor) up to the popup.
+    private _positionBridge(word: Box) {
         const popup = this._popup;
         const bridge = this._ensureBridge();
         if (!popup) return;
         const pr = popup.getBoundingClientRect();
+        const wordBottom = boxBottom(word);
         const left = Math.min(word.left, pr.left);
-        const right = Math.max(word.right, pr.right);
+        const right = Math.max(boxRight(word), pr.right);
         let top: number;
         let height: number;
-        if (pr.top >= word.bottom) {
-            top = word.bottom; // popup sits below the word
-            height = pr.top - word.bottom;
+        if (pr.top >= wordBottom) {
+            top = wordBottom; // popup sits below the word
+            height = pr.top - wordBottom;
         } else {
             top = pr.bottom; // popup sits above the word (the usual case)
             height = word.top - pr.bottom;
