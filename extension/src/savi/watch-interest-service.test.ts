@@ -303,11 +303,13 @@ it.each([undefined, null, NaN, '1500', 1499, 1500.5])(
             kind: 'hover',
             dwellMs,
             lineText: '今日',
-            lineStartMs: 0,
-            lineEndMs: 0,
-            textTiming: 'untimed',
         };
-        expect(await queueWatchInterest('local', 'a', item)).toEqual({ ok: false });
+        for (const clock of [
+            { lineStartMs: 0, lineEndMs: 0, textTiming: 'untimed' },
+            { lineStartMs: 1000, lineEndMs: 2500 },
+        ]) {
+            expect(await queueWatchInterest('local', 'a', { ...item, ...clock })).toEqual({ ok: false });
+        }
         expect(Object.keys(pending).filter((k) => k.startsWith('saviWatchInterest:'))).toHaveLength(0);
     }
 );
