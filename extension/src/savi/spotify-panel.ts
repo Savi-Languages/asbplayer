@@ -13,7 +13,7 @@ import {
 import { Segmenter, type SegmenterOutput } from './segmenter';
 import { serializeToSrt } from './subtitle-serializer';
 import { finishNotice } from './capture-notice';
-import type { SaviSegmentOp } from './messages';
+import type { SaviPlaybackStateMessage, SaviPlaybackStateResponse, SaviSegmentOp } from './messages';
 import { SpotifyReadingSurface } from './spotify-reading';
 import { PauseOnHoverMode } from '@project/common/settings';
 
@@ -100,6 +100,7 @@ export class SpotifyPanel {
     private startedAt = 0;
     private creditedId = '';
     private captureId = '';
+    private captureGeneration?: string;
     private segmenter?: Segmenter;
     private captureBusy = false;
     private captureFinishing = false;
@@ -107,6 +108,8 @@ export class SpotifyPanel {
     private autoRetryAt = 0;
     private deliberatelyStopped = new Set<string>();
     private captureChain = Promise.resolve();
+    private nextPlaybackBatch = 0;
+    private invalidatedThroughBatch = 0;
     private seen = new Set<string>();
     private exposureCoverage = new Map<string, number>();
     private buttons: HTMLButtonElement[] = [];
@@ -664,14 +667,12 @@ export class SpotifyPanel {
         this.arm(line);
     }
     private updateBookmarkButton() {
-        this.bookmarkButton.disabled = !this.selected || this.selected.timing !== 'timed' || !this.account;
-        this.bookmarkButton.title =
-            this.selected?.timing === 'untimed' ? 'Saving requires timed lyrics or a timed transcript.' : '';
+        this.bookmarkButton.disabled = !this.selected || !this.account;
+        this.bookmarkButton.title = this.selected?.timing === 'untimed' ? 'Save this line for text review.' : '';
     }
     private arm(line: SpotifyLine) {
         this.cancelDwell();
         if (
-            line.timing !== 'timed' ||
             this.mode !== 'explore' ||
             !this.hoverEnabled ||
             !this.account ||
@@ -698,6 +699,9 @@ export class SpotifyPanel {
                 gen !== this.generation ||
                 id !== this.state.identity?.id ||
                 this.state.playing ||
+                this.mode !== 'explore' ||
+                !this.hoverEnabled ||
+                !document.hasFocus() ||
                 this.selected !== line ||
                 this.state.positionMs !== position
             )
@@ -708,7 +712,7 @@ export class SpotifyPanel {
     private async save(kind: 'hover' | 'bookmark') {
         const line = this.selected,
             identity = this.state.identity;
-        if (!line || line.timing !== 'timed' || !identity || !this.account) return;
+        if (!line || !identity || !this.account) return;
         const account = this.account,
             key = `${account}:${identity.id}:${line.timing}:${line.start ?? line.text}`;
         if (kind === 'hover' && this.seen.has(key)) return;
@@ -807,6 +811,7 @@ export class SpotifyPanel {
             }
             this.autoRetryAt = 0;
             this.captureId = state.identity.id;
+            this.captureGeneration = r.generation;
             if (r.audio?.state !== 'recording') {
                 this.notice(
                     `Audio unavailable: ${r.audio?.reason ?? r.audio?.state ?? 'unknown status'}. Stop and retry after checking Savi.`
@@ -882,24 +887,95 @@ export class SpotifyPanel {
         }
         if (!ops.length) return;
         const episodeId = this.captureId;
-        this.captureChain = this.captureChain
-            .then(async () => {
-                const r = await this.deps.send({ command: 'savi-playback-state', episodeId, ops });
-                if (!r?.ok || r.audio === 'off') this.notice('Audio capture interrupted. Stop and retry in Savi.');
-            })
-            .catch(() => this.notice('Audio connection interrupted. Stop and retry.'));
+        const generation = this.captureGeneration;
+        const batchId = ++this.nextPlaybackBatch;
+        this.captureChain = this.captureChain.then(() =>
+            this.sendPlaybackBatch({ command: 'savi-playback-state', episodeId, generation, batchId, ops })
+        );
+    }
+    private async sendPlaybackBatch(message: SaviPlaybackStateMessage & { batchId: number }): Promise<void> {
+        const currentBatch = () =>
+            message.batchId > this.invalidatedThroughBatch &&
+            this.captureId === message.episodeId &&
+            this.captureGeneration === message.generation;
+        if (!currentBatch()) return;
+        let result: SaviPlaybackStateResponse | undefined;
+        try {
+            result = await this.deps.send(message);
+        } catch {
+            if (currentBatch()) this.notice('Audio connection interrupted. Stop and retry.');
+            return;
+        }
+        if (!currentBatch()) return;
+        if (result?.staleSeq) {
+            if (result.sequenceResynced && !message.sequenceRecovery) {
+                // Discard older queued boundaries. The daemon may already have
+                // applied them, so reopen only from the verified live position.
+                this.invalidatedThroughBatch = this.nextPlaybackBatch;
+                const ops = this.playbackRecoveryOps();
+                await this.sendPlaybackBatch({
+                    ...message,
+                    batchId: ++this.nextPlaybackBatch,
+                    sequenceRecovery: true,
+                    ops,
+                });
+                return;
+            }
+            this.releaseLocalCapture(true);
+            this.notice('Recording updates were rejected. Update Savi and restart recording.');
+            return;
+        }
+        if (result?.ownerAbsent || result?.notOwner) {
+            this.releaseLocalCapture(true);
+            this.notice('Recording stopped.');
+            return;
+        }
+        if (result?.sessionGone) {
+            this.releaseLocalCapture(false);
+            this.notice(
+                this.autoCapture
+                    ? 'Recording expired. Auto-capture can resume.'
+                    : 'Recording expired. Press Record to continue.'
+            );
+            return;
+        }
+        if (!result?.ok || result.audio === 'off') this.notice('Audio capture interrupted. Stop and retry in Savi.');
+    }
+    private playbackRecoveryOps(): SaviSegmentOp[] {
+        const ops: SaviSegmentOp[] = [{ op: 'segment-end' }];
+        const segmenter = this.segmenter;
+        if (!segmenter) return ops;
+        segmenter.pause();
+        const playback = readSpotifyPlayback(document, this.deps.media?.());
+        if (
+            playback.local &&
+            playback.playing &&
+            playback.identity?.id === this.captureId &&
+            playback.media === this.verifiedMedia &&
+            this.verifiedId === this.captureId &&
+            playback.positionMs !== undefined
+        ) {
+            segmenter.rateChange(playback.positionMs, playback.rate);
+            for (const output of segmenter.play(playback.positionMs)) {
+                if (output.type === 'segment-start') ops.push({ op: 'segment-start', segment: output.segment });
+            }
+            this.reassertedAt = performance.now();
+        }
+        return ops;
     }
     private async finishCapture() {
-        if (!this.captureId) return;
+        if (!this.captureId || this.captureFinishing) return;
         this.captureFinishing = true;
         const episodeId = this.captureId;
+        const generation = this.captureGeneration;
         this.enqueueOps(this.segmenter?.pause() ?? []);
         this.segmenter = undefined;
-        this.captureId = '';
         this.captureButton.textContent = 'Record audio';
         await this.captureChain;
         try {
-            const r = await this.deps.send({ command: 'savi-stop-capture', episodeId });
+            if (this.captureId !== episodeId || this.captureGeneration !== generation) return;
+            this.releaseLocalCapture(false);
+            const r = await this.deps.send({ command: 'savi-stop-capture', episodeId, generation });
             this.notice(
                 r?.stopped
                     ? 'Saving recorded audio in Savi…'
@@ -911,30 +987,45 @@ export class SpotifyPanel {
             this.captureFinishing = false;
         }
     }
-    /** Whether this panel is feeding a capture right now — its answer to the
-     *  background's 'savi-capture-ping' (capture-staleness.ts). */
+    /** Whether this panel is capturing or draining its final playback batch. */
     isCapturing(): boolean {
-        return !this.disposed && this.captureId !== '';
+        return this.captureFinishing || (!this.disposed && this.captureId !== '');
+    }
+    private releaseLocalCapture(blockAutomaticRestart: boolean) {
+        if (blockAutomaticRestart) {
+            this.deliberatelyStopped.add(this.captureId);
+            if (this.deliberatelyStopped.size > 100)
+                this.deliberatelyStopped.delete(this.deliberatelyStopped.values().next().value!);
+        }
+        this.invalidatedThroughBatch = this.nextPlaybackBatch;
+        this.captureId = '';
+        this.captureGeneration = undefined;
+        this.segmenter = undefined;
+        this.captureButton.textContent = 'Record audio';
     }
     captureEnded(message: any) {
         const identity = spotifyIdentity(message.src);
-        if (message.command === 'savi-capture-ended' && identity) {
-            if (this.captureId === identity.id && message.reason === 'ownership-transferred') {
-                // Ownership moved to another tab. Drop local recording state
-                // without stopping the daemon session now owned by that tab,
-                // and do not automatically compete for it on the next tick.
-                this.deliberatelyStopped.add(this.captureId);
-                if (this.deliberatelyStopped.size > 100)
-                    this.deliberatelyStopped.delete(this.deliberatelyStopped.values().next().value!);
-                this.captureId = '';
-                this.segmenter = undefined;
-                this.captureButton.textContent = 'Record audio';
-            }
+        if (message.command !== 'savi-capture-ended' || !identity) return;
+        if (message.expired || message.reason === 'ownership-transferred') {
+            if (
+                this.captureId !== identity.id ||
+                (message.generation !== undefined && message.generation !== this.captureGeneration)
+            )
+                return;
+            this.releaseLocalCapture(!message.expired);
             this.notice(
-                message.ok
-                    ? finishNotice(message.info ?? {}).text
-                    : (message.errorMessage ?? 'Audio save failed; retry in Savi.')
+                message.expired
+                    ? this.autoCapture
+                        ? 'Recording expired while idle. Automatic capture can resume with playback.'
+                        : 'Recording expired. Press Record to continue.'
+                    : (message.errorMessage ?? 'Recording moved to another tab.')
             );
+            return;
         }
+        this.notice(
+            message.ok
+                ? finishNotice(message.info ?? {}).text
+                : (message.errorMessage ?? 'Audio save failed; retry in Savi.')
+        );
     }
 }

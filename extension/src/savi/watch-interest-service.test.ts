@@ -93,19 +93,58 @@ test('Watch blocks automatic hover mining but permits deliberate bookmarks', asy
     expect(await queueWatchInterest('local', 'a', item)).toEqual({ ok: false });
     expect(await queueWatchInterest('local', 'a', { ...item, kind: 'bookmark' })).toEqual({ ok: true });
 });
-test('rejects untimed interests that the cloud contract cannot store', async () => {
-    const base = {
-        lang: 'ja',
-        episodeId: 'spotify:track:1234567890123456789012',
-        kind: 'bookmark',
-        lineText: '最初の行',
-        textTiming: 'untimed',
-        lineStartMs: 0,
-        lineEndMs: 0,
-    };
-    expect(await queueWatchInterest('local', 'a', base)).toEqual({ ok: false });
-    expect(Object.keys(pending).filter((k) => k.startsWith('saviWatchInterest:'))).toHaveLength(0);
-    expect(await queueWatchInterest('local', 'a', { ...base, lineEndMs: 1000 })).toEqual({ ok: false });
+const untimedItem = {
+    lang: 'ja',
+    episodeId: 'spotify:track:1234567890123456789012',
+    kind: 'bookmark',
+    lineText: '最初の行',
+    textTiming: 'untimed',
+    lineStartMs: 0,
+    lineEndMs: 0,
+};
+
+test('queues and retries untimed interests by text, focus, and kind', async () => {
+    const focused = { ...untimedItem, focus: '最初' };
+    const secondLine = { ...untimedItem, lineText: '次の行' };
+    const hover = { ...untimedItem, kind: 'hover', dwellMs: 1500 };
+    expect(await queueWatchInterest('local', 'a', untimedItem)).toEqual({ ok: true });
+    await drainWatchInterest('local');
+    expect(await queueWatchInterest('local', 'a', { ...untimedItem, lineText: '  最初の行  ' })).toEqual({ ok: true });
+    expect(await queueWatchInterest('local', 'a', focused)).toEqual({ ok: true });
+    expect(await queueWatchInterest('local', 'a', { ...focused, focus: '  最初  ' })).toEqual({ ok: true });
+    expect(await queueWatchInterest('local', 'a', secondLine)).toEqual({ ok: true });
+    expect(await queueWatchInterest('local', 'a', hover)).toEqual({ ok: true });
+    await drainWatchInterest('local');
+
+    const keys = Object.keys(pending).filter((key) => key.startsWith('saviWatchInterest:'));
+    expect(keys).toHaveLength(4);
+    for (const key of keys) pending[key].retryAt = Date.now() - 1;
+    request.mockClear();
+    request.mockImplementation(async (path: string) =>
+        path === '/v2/settings'
+            ? { settings: { saviSavePausedHovers: { value: true }, saviImmersionMode: { value: 'explore' } } }
+            : {}
+    );
+    await drainWatchInterest('local');
+    const posted = request.mock.calls
+        .filter(([path, method]) => path === '/v2/watch-review' && method === 'POST')
+        .map(([, , item]) => item);
+    expect(posted).toHaveLength(4);
+    expect(posted).toEqual(expect.arrayContaining([untimedItem, focused, secondLine, hover]));
+    expect(keys.every((key) => pending[key] === undefined)).toBe(true);
+});
+
+test('rejects untimed spans, screenshots, and empty text', async () => {
+    for (const invalid of [
+        { lineStartMs: 1 },
+        { lineEndMs: 1000 },
+        { textTiming: undefined },
+        { screenshotDataUrl: 'data:image/jpeg;base64,AAAA' },
+        { lineText: '   ' },
+    ]) {
+        expect(await queueWatchInterest('local', 'a', { ...untimedItem, ...invalid })).toEqual({ ok: false });
+    }
+    expect(Object.keys(pending).filter((key) => key.startsWith('saviWatchInterest:'))).toHaveLength(0);
 });
 
 test('keeps an explicit bookmark when the same line already has a hover job', async () => {
@@ -247,3 +286,30 @@ test('honors bookmark retry backoff even when automatic hover saving is disabled
     expect(request).toHaveBeenCalledTimes(1);
     expect(pending[key]).toBeDefined();
 });
+
+test('an empty or unrelated watch-interest outbox performs no cloud request', async () => {
+    pending['saviWatchInterest:other'] = { account: 'b', base: 'local', item: { kind: 'bookmark' } };
+    await drainWatchInterest('local');
+    expect(targetCloud).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+});
+
+it.each([undefined, null, NaN, '1500', 1499, 1500.5])(
+    'rejects an invalid hover duration %s before queueing',
+    async (dwellMs) => {
+        const item = {
+            lang: 'ja',
+            episodeId: 'spotify:track:123',
+            kind: 'hover',
+            dwellMs,
+            lineText: '今日',
+        };
+        for (const clock of [
+            { lineStartMs: 0, lineEndMs: 0, textTiming: 'untimed' },
+            { lineStartMs: 1000, lineEndMs: 2500 },
+        ]) {
+            expect(await queueWatchInterest('local', 'a', { ...item, ...clock })).toEqual({ ok: false });
+        }
+        expect(Object.keys(pending).filter((k) => k.startsWith('saviWatchInterest:'))).toHaveLength(0);
+    }
+);
