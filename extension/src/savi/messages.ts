@@ -31,8 +31,9 @@ export interface SaviStartCaptureMessage {
     // back to the name where absent.
     readonly showId?: string;
     // Episode label (e.g. "S1:E3 Secrets") or, when no show is known, the
-    // best available page title. Always present.
-    readonly title: string;
+    // best available page title. Omitted when an embedded player exposes only
+    // a generic site label, so an existing real title is not overwritten.
+    readonly title?: string;
     readonly lang?: string;
     readonly subtitles: string;
     readonly subtitleFormat: 'srt' | 'vtt';
@@ -46,11 +47,14 @@ export interface SaviStartCaptureMessage {
 
 export interface SaviStopCaptureMessage {
     readonly command: 'savi-stop-capture';
+    readonly episodeId?: string;
+    readonly generation?: string;
 }
 
 export interface SaviStartCaptureResponse {
     readonly started: boolean;
     readonly captureId?: string;
+    readonly generation?: string;
     /** The daemon's audio report (SV-18): whether ITS tap is recording for
      *  this session. `legacy` means an old daemon that ignored the field. */
     readonly audio?: SaviCaptureAudio;
@@ -63,6 +67,7 @@ export interface SaviStartCaptureResponse {
 // SaviCaptureEndedMessage so it never depends on a service-worker-bound
 // response channel staying alive.
 export interface SaviStopCaptureResponse {
+    readonly alreadyStopped?: boolean;
     readonly stopped: boolean;
     readonly errorMessage?: string;
 }
@@ -74,10 +79,22 @@ export interface SaviStopCaptureResponse {
 // are low-frequency, so waking a sleeping service worker per batch is fine.
 export interface SaviPlaybackStateMessage {
     readonly command: 'savi-playback-state';
+    /** Monotonic within generation, unchanged across sendMessage retries. */
+    readonly batchId?: number;
+    /** Fresh boundaries sampled after the daemon reported a stale sequence. */
+    readonly sequenceRecovery?: true;
+    readonly generation?: string;
+    readonly episodeId?: string;
     readonly ops: SaviSegmentOp[];
 }
 
 export interface SaviPlaybackStateResponse {
+    readonly staleSeq?: boolean;
+    /** Cursor repaired; caller must send fresh boundaries at the live playhead. */
+    readonly sequenceResynced?: boolean;
+    /** No record or matching expiry remains; stop locally without restarting. */
+    readonly ownerAbsent?: boolean;
+    readonly notOwner?: boolean;
     readonly ok: boolean;
     /** The daemon's current audio state for the session ('recording' | 'idle'
      *  | 'off'), when known. */
@@ -204,6 +221,7 @@ export interface SaviKanjiResponse {
 }
 
 export interface SaviTokenizeResponse {
+    readonly rawTokens?: SaviToken[];
     readonly tokens: SaviToken[];
 }
 
@@ -329,6 +347,7 @@ export interface SaviEngagementSessionMessage {
 
 export interface SaviWatchedLineResponse {
     readonly ok: boolean;
+    readonly reason?: 'not-configured' | 'unreachable' | 'rejected';
 }
 
 // Search OpenSubtitles.com for a subtitle in the target language and return its
@@ -489,6 +508,15 @@ export interface SaviGlossTranslateMessage {
     readonly context?: string;
 }
 
+/** A whole subtitle translated into the learner's native language, separate from word glosses. */
+export interface SaviSubtitleTranslateMessage {
+    readonly command: 'savi-subtitle-translate';
+    readonly text: string;
+    readonly sourceLang: string;
+    readonly targetLang: string;
+    readonly context?: string;
+}
+
 export interface SaviGlossTranslateResponse {
     /** The gloss, or undefined when signed out / every provider failed. */
     readonly text?: string;
@@ -564,6 +592,8 @@ export interface SaviNotifyToVideoMessage {
 
 export interface SaviCaptureEndedToVideoMessage {
     readonly command: 'savi-capture-ended';
+    readonly generation?: string;
+    readonly reason?: 'ownership-transferred';
     readonly src: string;
     readonly ok: boolean;
     readonly info?: CaptureFinishInfo;
@@ -582,4 +612,24 @@ export interface SaviRequestStartToVideoMessage {
 export interface SaviCommand<M> {
     readonly sender: 'savi-video' | 'savi-popup' | 'savi-extension-to-video';
     readonly message: M;
+}
+
+// Target attention features are independent of capture success and never delay it.
+export interface SaviEpisodeTargetsMessage {
+    command: 'savi-episode-targets';
+    episodeId: string;
+    title: string;
+    show?: string;
+    lang: string;
+}
+export interface SaviTargetFeedbackMessage {
+    command: 'savi-target-feedback';
+    account: string;
+    actions: import('./target-types').TargetFeedback[];
+}
+
+export interface SaviMineTargetsMessage {
+    command: 'savi-mine-targets';
+    account: string;
+    mines: import('./target-types').HeardTargetMine[];
 }
