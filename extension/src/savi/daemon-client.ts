@@ -604,10 +604,25 @@ export async function mineHeardTarget(
     config: SaviDaemonConfig,
     body: import('./target-types').HeardTargetMine & { eligible: boolean; autoMineToAnki: boolean }
 ): Promise<{ ok: boolean; ankiPending?: boolean }> {
-    // Eligibility was already checked by the authenticated extension cloud
-    // client. Only the daemon bearer and the decision cross this boundary. In
-    // the documented no-LAN-token setup the owner's JWT doubles as that bearer;
-    // it is never forwarded again as a separate identity credential.
-    if (!config.token) throw new Error('A Savi daemon bearer is required for target mining');
-    return request({ baseUrl: config.baseUrl, token: config.token }, '/v2/targets/mine', jsonInit(body));
+    // The daemon verifies the signed-in owner as well as admission to the
+    // daemon. When the JWT itself is the bearer, send it only once.
+    if (!config.accountJwt?.trim() || !config.token.trim()) {
+        throw new Error('Sign in to Savi to collect target words');
+    }
+    const base = normalizedBaseUrl(config.baseUrl);
+    const url = new URL(base);
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    if (
+        (url.protocol !== 'https:' && !(local && url.protocol === 'http:')) ||
+        url.username ||
+        url.password ||
+        url.search ||
+        url.hash
+    ) {
+        throw new Error('Configure a loopback or HTTPS daemon for target words');
+    }
+    // Pin owner-authenticated writes to the configured endpoint. A health
+    // response on another port is not sufficient to establish its identity.
+    const auth = config.token === config.accountJwt ? { baseUrl: base, token: config.token } : config;
+    return doFetch(base, auth, '/v2/targets/mine', { ...jsonInit(body), redirect: 'error', credentials: 'omit' });
 }
