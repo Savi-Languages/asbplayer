@@ -94,50 +94,108 @@ describe('the credential split on the wire', () => {
         expect('X-Savi-Account' in lastFetchHeaders()).toBe(false);
     });
 
-    it('never relays the cloud account credential to local target mining', async () => {
+    const local = { baseUrl: 'http://127.0.0.1:4030', token: 'lan-token', accountJwt: 'cloud-jwt' };
+    const mine = {
+        account: 'alice',
+        episodeId: 'netflix:1',
+        tmdb: 1,
+        lineStartMs: 1000,
+        occurredAtMs: 2000,
+        lang: 'ja',
+        lineText: '関与',
+        surface: '関与',
+        lemma: '関与',
+        exportToAnki: false,
+        eligible: true,
+        autoMineToAnki: false,
+    };
+
+    it('sends the owner identity alongside the LAN bearer only in the headers', async () => {
         global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: true }) }) as any;
-        await mineHeardTarget(
-            { baseUrl: 'http://127.0.0.1:4030', token: 'lan-token', accountJwt: 'cloud-jwt' },
-            {
-                account: 'alice',
-                episodeId: 'netflix:1',
-                tmdb: 1,
-                lineStartMs: 1000,
-                occurredAtMs: 2000,
-                lang: 'ja',
-                lineText: '関与',
-                surface: '関与',
-                lemma: '関与',
-                exportToAnki: false,
-                eligible: true,
-                autoMineToAnki: false,
-            }
+        await mineHeardTarget(local, mine);
+        expect(lastFetchHeaders()).toMatchObject({
+            Authorization: 'Bearer lan-token',
+            'X-Savi-Account': 'cloud-jwt',
+        });
+        expect(global.fetch).toHaveBeenCalledWith(
+            'http://127.0.0.1:4030/v2/targets/mine',
+            expect.objectContaining({ redirect: 'error', body: JSON.stringify(mine) })
         );
-        expect(lastFetchHeaders()['Authorization']).toBe('Bearer lan-token');
+    });
+
+    it('uses the owner JWT once when no LAN token is configured', async () => {
+        global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: true }) }) as any;
+        await mineHeardTarget({ ...local, token: 'cloud-jwt' }, mine);
+        expect(lastFetchHeaders()['Authorization']).toBe('Bearer cloud-jwt');
         expect('X-Savi-Account' in lastFetchHeaders()).toBe(false);
     });
 
-    it('uses the owner JWT as the daemon bearer when no LAN token is configured', async () => {
+    it('keeps signed-out mine requests off the wire', async () => {
+        global.fetch = jest.fn();
+        await expect(mineHeardTarget({ ...local, accountJwt: undefined }, mine)).rejects.toThrow();
+        expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        'http://desktop.local:4030',
+        'http://localhost.example.org',
+        'https://user@example.org',
+        'http://127.0.0.1:4030/?query=1',
+        'file:///test',
+    ])('refuses an unsafe owner destination %s', async (baseUrl) => {
+        global.fetch = jest.fn();
+        await expect(mineHeardTarget({ ...local, baseUrl }, mine)).rejects.toThrow();
+        expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    it('does not probe other ports with owner credentials after a network error', async () => {
+        global.fetch = jest.fn().mockRejectedValue(new TypeError('offline'));
+        await expect(mineHeardTarget(local, mine)).rejects.toThrow('offline');
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('reuses the working loopback port only for the same connection and session', async () => {
+        const reply = { ok: true, json: async () => ({ ok: true }) };
+        const mock = jest.fn().mockRejectedValueOnce(new TypeError('busy')).mockResolvedValue(reply);
+        global.fetch = mock;
+        await postPlaybackState(local, { captureId: 'c', seq: 1, ops: [] });
+        expect(mock.mock.calls[2][0]).toBe('http://127.0.0.1:4350/v2/capture/playback-state');
+        await mineHeardTarget({ ...local }, mine);
+        expect(mock.mock.calls[3][0]).toBe('http://127.0.0.1:4350/v2/targets/mine');
+        expect(mock.mock.calls[3][1]).toMatchObject({ redirect: 'error', credentials: 'omit' });
+        mock.mockRejectedValueOnce(new TypeError('moved'));
+        await expect(mineHeardTarget(local, mine)).rejects.toThrow('moved');
+        await mineHeardTarget(local, mine);
+        expect(mock.mock.calls.at(-1)?.[0]).toBe(local.baseUrl + '/v2/targets/mine');
+        mock.mockRejectedValueOnce(new TypeError('busy'));
+        await postPlaybackState(local, { captureId: 'c', seq: 2, ops: [] });
+        for (const change of [{ token: 'new-lan' }, { accountJwt: 'other' }, { baseUrl: 'https://desktop.local' }]) {
+            const config = { ...local, ...change };
+            await mineHeardTarget(config, mine);
+            expect(mock.mock.calls.at(-1)?.[0]).toBe(config.baseUrl + '/v2/targets/mine');
+        }
+    });
+
+    it('does not trust a health response when the actual request fails', async () => {
+        const mock = jest
+            .fn()
+            .mockRejectedValueOnce(new TypeError('busy'))
+            .mockResolvedValueOnce({ ok: true })
+            .mockRejectedValueOnce(new TypeError('offline'))
+            .mockResolvedValue({ ok: true, json: async () => ({ ok: true }) });
+        global.fetch = mock;
+        await expect(postPlaybackState(local, { captureId: 'c', seq: 2, ops: [] })).rejects.toThrow();
+        await mineHeardTarget(local, mine);
+        expect(mock.mock.calls.at(-1)?.[0]).toBe(local.baseUrl + '/v2/targets/mine');
+    });
+
+    it('supports an explicitly configured HTTPS daemon', async () => {
         global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: true }) }) as any;
-        await mineHeardTarget(
-            { baseUrl: 'http://127.0.0.1:4030', token: 'cloud-jwt', accountJwt: 'cloud-jwt' },
-            {
-                account: 'alice',
-                episodeId: 'netflix:1',
-                tmdb: 1,
-                lineStartMs: 1000,
-                occurredAtMs: 2000,
-                lang: 'ja',
-                lineText: '関与',
-                surface: '関与',
-                lemma: '関与',
-                exportToAnki: false,
-                eligible: true,
-                autoMineToAnki: false,
-            }
+        await mineHeardTarget({ ...local, baseUrl: 'https://desktop.local:4030/' }, mine);
+        expect(global.fetch).toHaveBeenCalledWith(
+            'https://desktop.local:4030/v2/targets/mine',
+            expect.objectContaining({ redirect: 'error' })
         );
-        expect(lastFetchHeaders()['Authorization']).toBe('Bearer cloud-jwt');
-        expect('X-Savi-Account' in lastFetchHeaders()).toBe(false);
     });
 });
 

@@ -170,7 +170,7 @@ smaller than the target line**, give it its own size under Settings → Subtitle
 appearance → the second track's tab (per-track styling); savi can't guess which
 track is your native one.
 
-## Target words (0.78.0)
+## Target words (0.86.16)
 
 With the matching Savi cloud and daemon, episode preparation selects a small list
 from public subtitle profiles and your current vocabulary. Resolved episodes can
@@ -197,10 +197,19 @@ fragments cannot manufacture coverage. Mining uses a durable account/language/
 episode/cue-start/lemma identity in browser storage and daemon SQLite. The signed-in
 extension checks fresh known/suppressed state through the cloud, verifies the
 response account, and sends `eligible` and `autoMineToAnki` to the daemon. The
-daemon authenticates with the LAN token or, when no LAN token is configured, the
-owner JWT; target mining sends no separate `X-Savi-Account` header and the daemon
-does not relay a credential or call the cloud. This requires the daemon contract
-in [Savi #74](https://github.com/Savi-Languages/savi/pull/74), version 0.78.0.
+daemon verifies the account against its pinned owner. With a LAN token the
+extension sends it as the bearer and puts the signed-in owner's JWT in
+`X-Savi-Account`. Without a LAN token the JWT is the bearer and is sent only
+once. Neither credential is stored in the mining queue. A missing or changed
+session leaves the item queued for its owner.
+
+Configure the daemon's exact loopback address and port or its HTTPS URL for
+mining. Saves can reuse an alternate loopback port after a successful daemon
+request with the same settings and signed-in session. A health probe alone is
+insufficient. Saves never probe ports or follow redirects. The daemon
+does not forward the credentials to the cloud. Install the matching daemon
+from [Savi #74](https://github.com/Savi-Languages/savi/pull/74), version
+0.86.16, before rolling out the extension.
 Optional audio and JPEG frames stay local and are best effort; protected video
 with an active DRM session is not sampled through canvas.
 Anki export requires opt-in in both the prepared request and current cloud setting,

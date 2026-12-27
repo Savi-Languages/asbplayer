@@ -26,12 +26,8 @@
 // serves no CORS headers by design — it expects same-origin or trusted
 // callers).
 //
-// PORT DISCOVERY: if the daemon's preferred port is taken by another program,
-// the desktop shell walks preferred..preferred+5 and binds the first free one.
-// When a request fails at the network level, we probe the same candidate range
-// with GET /v2/health (which requires the bearer token — a 200 proves it's OUR
-// daemon, not whatever else answered) and pin the discovered base until it
-// stops responding.
+// The desktop shell may fall back to another loopback port. A successful
+// authenticated request, not a health probe alone, confirms the working route.
 
 export interface SaviDaemonConfig {
     readonly baseUrl: string;
@@ -70,11 +66,21 @@ export const normalizedBaseUrl = (baseUrl: string) => baseUrl.trim().replace(/\/
 // 8290 ("Tianxiao"). None are registered or common local-dev ports.
 const PORT_CANDIDATES = [4030, 4350, 3070, 6880, 8290];
 
-// The base that most recently answered /v2/health after a network failure on
-// the configured URL. Module state per extension context (background and the
-// offscreen document each discover independently — that's fine, it's one
-// health probe each).
-let discoveredBaseUrl: string | null = null;
+// Only reuse a working route for the connection that selected it. This
+// in-memory record is local to the extension context and never persisted.
+let discovered: { configured: string; base: string; config: SaviDaemonConfig } | undefined;
+const workingBase = (configured: string, config: SaviDaemonConfig) => {
+    if (!discovered) return configured;
+    if (
+        discovered.configured !== configured ||
+        discovered.config.token !== config.token ||
+        discovered.config.accountJwt !== config.accountJwt
+    ) {
+        discovered = undefined;
+        return configured;
+    }
+    return discovered.base;
+};
 
 /** The configured base plus its port-walk siblings (loopback hosts only —
  *  a remote/mDNS daemon has a fixed, deliberately-configured address). */
@@ -103,6 +109,8 @@ const candidateBaseUrls = (configuredBase: string): string[] => {
 const probeHealth = async (base: string, token: string): Promise<boolean> => {
     try {
         const response = await fetch(`${base}/v2/health`, {
+            redirect: 'error',
+            credentials: 'omit',
             headers: { Authorization: `Bearer ${token}` },
         });
         return response.ok;
@@ -151,7 +159,7 @@ export const isDaemonResponseError = (error: unknown): boolean => error instance
 
 const request = async (config: SaviDaemonConfig, path: string, init: RequestInit) => {
     const configured = normalizedBaseUrl(config.baseUrl);
-    const base = discoveredBaseUrl ?? configured;
+    const base = workingBase(configured, config);
 
     try {
         return await doFetch(base, config, path, init);
@@ -163,7 +171,7 @@ const request = async (config: SaviDaemonConfig, path: string, init: RequestInit
             throw e;
         }
 
-        discoveredBaseUrl = null;
+        if (discovered?.base === base) discovered = undefined;
 
         for (const candidate of candidateBaseUrls(configured)) {
             if (candidate === base) {
@@ -171,8 +179,13 @@ const request = async (config: SaviDaemonConfig, path: string, init: RequestInit
             }
 
             if (await probeHealth(candidate, config.token)) {
-                discoveredBaseUrl = candidate;
-                return await doFetch(candidate, config, path, init);
+                const result = await doFetch(candidate, config, path, {
+                    ...init,
+                    redirect: 'error',
+                    credentials: 'omit',
+                });
+                discovered = { configured, base: candidate, config: { ...config } };
+                return result;
             }
         }
 
@@ -621,10 +634,36 @@ export async function mineHeardTarget(
     config: SaviDaemonConfig,
     body: import('./target-types').HeardTargetMine & { eligible: boolean; autoMineToAnki: boolean }
 ): Promise<{ ok: boolean; ankiPending?: boolean }> {
-    // Eligibility was already checked by the authenticated extension cloud
-    // client. Only the daemon bearer and the decision cross this boundary. In
-    // the documented no-LAN-token setup the owner's JWT doubles as that bearer;
-    // it is never forwarded again as a separate identity credential.
-    if (!config.token) throw new Error('A Savi daemon bearer is required for target mining');
-    return request({ baseUrl: config.baseUrl, token: config.token }, '/v2/targets/mine', jsonInit(body));
+    // The daemon verifies the signed-in owner as well as admission to the
+    // daemon. When the JWT itself is the bearer, send it only once.
+    if (!config.accountJwt?.trim() || !config.token.trim()) {
+        throw new Error('Sign in to Savi to collect target words');
+    }
+    const base = normalizedBaseUrl(config.baseUrl);
+    const url = new URL(base);
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    if (
+        (url.protocol !== 'https:' && !(local && url.protocol === 'http:')) ||
+        url.username ||
+        url.password ||
+        url.search ||
+        url.hash
+    ) {
+        throw new Error('Configure a loopback or HTTPS daemon for target words');
+    }
+    // Never use a target payload for discovery. Only reuse a working
+    // loopback route for this exact endpoint and signed-in connection.
+    const working = workingBase(base, config);
+    const target = local && url.pathname === '/' ? working : base;
+    const auth = config.token === config.accountJwt ? { baseUrl: base, token: config.token } : config;
+    try {
+        return await doFetch(target, auth, '/v2/targets/mine', {
+            ...jsonInit(body),
+            redirect: 'error',
+            credentials: 'omit',
+        });
+    } catch (error) {
+        if (!isDaemonResponseError(error) && discovered?.base === target) discovered = undefined;
+        throw error;
+    }
 }
