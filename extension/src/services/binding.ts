@@ -818,6 +818,10 @@ export default class Binding {
     }
 
     applySaviLanguageGate(verdict: LanguageGateVerdict) {
+        if (!this.subscribed) {
+            return;
+        }
+
         // Offer the manual hush only while we are guessing. Outside `unknown`
         // the control is either noise (we matched) or moot (savi is already off).
         this._saviHushWanted = verdict.reason === 'unknown';
@@ -2009,15 +2013,18 @@ export default class Binding {
         return await cropAndResize(maxWidth, maxHeight, rect, tabImageDataUrl);
     }
 
-    async loadSubtitles(files: File[], flatten: boolean, syncWithAsbplayerId?: string, language?: string) {
-        // Carry language with the actual files, including the app round trip.
-        // A manual file load clears it; unrelated files/episodes cannot reuse it.
-        this._subtitleLanguageContext.begin(
-            language,
-            flatten && files.length > 0 ? [files[0].name] : files.map((file) => file.name),
-            window.location.href,
-            document.title
-        );
+    async loadSubtitles(
+        files: File[],
+        flatten: boolean,
+        syncWithAsbplayerId?: string,
+        language?: string,
+        isCurrent: () => boolean = () => true
+    ): Promise<boolean> {
+        if (!isCurrent()) return false;
+        const subtitleFileNames = flatten && files.length > 0 ? [files[0].name] : files.map((file) => file.name);
+        const beginSubtitleLanguage = () =>
+            this._subtitleLanguageContext.begin(language, subtitleFileNames, window.location.href, document.title);
+
         const {
             streamingSubtitleListPreference,
             subtitleRegexFilter,
@@ -2035,6 +2042,8 @@ export default class Binding {
             'subtitleHtml',
             'convertNetflixRuby',
         ]);
+        if (!isCurrent()) return false;
+
         const syncWithAsbplayerTab = async (withSyncedAsbplayerOnly: boolean, withAsbplayerId: string | undefined) => {
             const syncMessage: VideoToExtensionCommand<ExtensionSyncMessage> = {
                 sender: 'asbplayer-video',
@@ -2055,7 +2064,10 @@ export default class Binding {
                 },
                 src: this._registeredVideoSrc,
             };
+            if (!isCurrent()) return false;
+            if (streamingSubtitleListPreference === SubtitleListPreference.app) beginSubtitleLanguage();
             browser.runtime.sendMessage(syncMessage);
+            return true;
         };
 
         switch (streamingSubtitleListPreference) {
@@ -2069,11 +2081,10 @@ export default class Binding {
                 });
                 const offset = rememberSubtitleOffset ? lastSubtitleOffset : 0;
                 const subtitles = await reader.subtitles(files, flatten);
+                if (!isCurrent()) return false;
 
-                // Order is important: sync with tab first, then update our subtitle controller
-                // since the subtitle controller may send coloring messages as soon as it gets
-                // the new subtitles, and the tab needs to have the new subtitles loaded before
-                // receiving their colors.
+                // Start forwarding before the local update. The forwarding path
+                // checks the request again after it serializes the files.
 
                 // If target asbplayer is not specified, then sync with any already-synced asbplayer
                 // Otherwise, sync with the target asbplayer.
@@ -2081,6 +2092,7 @@ export default class Binding {
                 const withSyncedAsbplayerOnly = syncWithAsbplayerId === undefined;
                 syncWithAsbplayerTab(withSyncedAsbplayerOnly, syncWithAsbplayerId);
 
+                beginSubtitleLanguage();
                 this._updateSubtitles(
                     subtitles.map((s, index) => ({
                         start: s.start + offset,
@@ -2093,13 +2105,13 @@ export default class Binding {
                         originalEnd: s.end,
                         tokenization: s.tokenization,
                     })),
-                    flatten ? [files[0].name] : files.map((f) => f.name)
+                    subtitleFileNames
                 );
-                break;
+                return true;
             case SubtitleListPreference.app:
-                syncWithAsbplayerTab(false, undefined);
-                break;
+                return syncWithAsbplayerTab(false, undefined);
         }
+        return false;
     }
 
     private _updateSubtitles(subtitles: IndexedSubtitleModel[], subtitleFileNames: string[]) {

@@ -49,13 +49,17 @@ describe('shouldPauseForAsbplayerHover', () => {
         document.body.appendChild(line);
         try {
             await hover.start();
+            line.textContent = 'otro gato';
+            expect(hover.handlesHover(line)).toBe(false);
+            line.textContent = 'el gato';
+            expect(hover.handlesHover(line)).toBe(true);
             line.dispatchEvent(new MouseEvent('mousemove', { bubbles: true }));
             if (
                 shouldPauseForAsbplayerHover({
-                    overSubtitleText: true,
+                    overSubtitleText: isSubtitleHoverTarget(line),
                     pauseOnHoverEnabled: true,
                     videoPaused: video.paused,
-                    saviHoverPauseActive: true,
+                    saviHoverPauseActive: hover.handlesHover(line),
                 })
             ) {
                 pause();

@@ -848,6 +848,7 @@ export default class VideoDataSyncController {
         language: string;
         verifyAgainstQuery: boolean;
     }): Promise<boolean> {
+        const isCurrent = this._subtitleDownloadGuard();
         const command: SaviCommand<SaviOpenSubtitlesFetchMessage> = {
             sender: 'savi-video',
             message: {
@@ -861,7 +862,7 @@ export default class VideoDataSyncController {
 
         const response = (await browser.runtime.sendMessage(command)) as SaviOpenSubtitlesFetchResponse | undefined;
 
-        if (!response?.ok || !response.content) {
+        if (!isCurrent() || !response?.ok || !response.content) {
             return false;
         }
 
@@ -875,8 +876,14 @@ export default class VideoDataSyncController {
         }
 
         const name = /\.(srt|ass|ssa|vtt)$/i.test(response.name ?? '') ? response.name! : `${query}.srt`;
-        this._context.loadSubtitles([new File([response.content], name)], false, undefined, language);
-        return true;
+        const loaded = await this._context.loadSubtitles(
+            [new File([response.content], name)],
+            false,
+            undefined,
+            language,
+            isCurrent
+        );
+        return loaded && isCurrent();
     }
 
     private async _canAutoSync(): Promise<boolean> {
@@ -1029,25 +1036,26 @@ export default class VideoDataSyncController {
                 if ('confirm' === message.command) {
                     const confirmMessage = message as VideoDataUiBridgeConfirmMessage;
 
-                    if (confirmMessage.shouldRememberTrackChoices) {
+                    const data = confirmMessage.data as ConfirmedVideoDataSubtitleTrack[];
+                    const isCurrent = this._subtitleDownloadGuard();
+                    dataWasSynced =
+                        (await this._syncDataArray(data, confirmMessage.syncWithAsbplayerId)) && isCurrent();
+
+                    if (dataWasSynced && confirmMessage.shouldRememberTrackChoices) {
                         this.lastLanguagesSynced = confirmMessage.data
                             .map((track) => track.language)
                             .filter((language) => language !== undefined) as string[];
                         await this._context.settings
                             .set({ streamingLastLanguagesSynced: this._lastLanguagesSynced })
                             .catch(() => {});
+                        dataWasSynced = isCurrent();
                     }
-
-                    const data = confirmMessage.data as ConfirmedVideoDataSubtitleTrack[];
-
-                    dataWasSynced = await this._syncDataArray(data, confirmMessage.syncWithAsbplayerId);
                 } else if ('openFile' === message.command) {
                     const openFileMessage = message as VideoDataUiBridgeOpenFileMessage;
                     const subtitles = openFileMessage.subtitles as SerializedSubtitleFile[];
 
                     try {
-                        await this._syncSubtitles(subtitles, false);
-                        dataWasSynced = true;
+                        dataWasSynced = await this._syncSubtitles(subtitles, false);
                     } catch (e) {
                         if (e instanceof Error) {
                             await this._reportError(e.message);
@@ -1131,88 +1139,56 @@ export default class VideoDataSyncController {
         this._wasPaused = undefined;
     }
 
-    private async _syncData(data: VideoDataSubtitleTrack[], language?: string) {
-        try {
-            let subtitles: SerializedSubtitleFile[] = [];
-            let realTrackLoaded = false;
-            const sourceBasename = this._syncedData?.basename;
-            const sourceEpisodeId = this._syncedData?.episodeId;
-            const sourceUrl = this._syncedData?.sourceUrl;
-            const sourceRequestId = this._syncedData?.requestId;
-
-            for (let i = 0; i < data.length; i++) {
-                const { extension, url, language, localFile } = data[i];
-                const subtitleFiles = await this._subtitlesForUrl(
-                    this._defaultVideoName(sourceBasename, data[i]),
-                    language,
-                    extension,
-                    url,
-                    localFile,
-                    sourceEpisodeId,
-                    sourceUrl
-                ).catch(async (error) => {
-                    if (!realTrackLoaded || error instanceof StaleSubtitleResponse) throw error;
-                    console.warn('[savi subtitle sync] optional subtitle track failed', (error as Error).message);
-                    return undefined;
-                });
-                if (subtitleFiles === undefined) {
-                    if (!realTrackLoaded) return false;
-                    continue;
-                }
-                subtitles.push(...subtitleFiles);
-                if (url !== '-' && subtitleFiles.length > 0) realTrackLoaded = true;
-            }
-
-            if (
-                !subtitleSourceMatchesUrl(sourceUrl, window.location.href) ||
-                (sourceRequestId !== undefined && sourceRequestId !== this._syncedDataRequestId)
-            ) {
-                console.info(
-                    '[savi subtitle sync] page or request changed while subtitles were downloading; discarding them'
-                );
-                return false;
-            }
-
-            await this._syncSubtitles(
-                subtitles,
-                data.some((track) => typeof track.url === 'object'),
-                undefined,
-                language ?? data.find((track) => track.language && track.language !== '-')?.language
-            );
-            return true;
-        } catch (error) {
-            if (error instanceof StaleSubtitleResponse) return false;
-            if (typeof (error as Error).message !== 'undefined') {
-                await this._reportError(`Data Sync failed: ${(error as Error).message}`);
-            }
-
-            return false;
-        }
+    private _syncData(data: VideoDataSubtitleTrack[], language?: string) {
+        const basename = this._syncedData?.basename;
+        return this._syncTracks(
+            data.map((track) => ({ ...track, name: this._defaultVideoName(basename, track) })),
+            undefined,
+            language
+        );
     }
 
-    private async _syncDataArray(data: ConfirmedVideoDataSubtitleTrack[], syncWithAsbplayerId?: string) {
-        try {
-            let subtitles: SerializedSubtitleFile[] = [];
-            let realTrackLoaded = false;
-            const sourceEpisodeId = this._syncedData?.episodeId;
-            const sourceUrl = this._syncedData?.sourceUrl;
-            const sourceRequestId = this._syncedData?.requestId;
+    private _syncDataArray(data: ConfirmedVideoDataSubtitleTrack[], syncWithAsbplayerId?: string) {
+        return this._syncTracks(data, syncWithAsbplayerId);
+    }
 
-            for (let i = 0; i < data.length; i++) {
-                const { name, language, extension, url, localFile } = data[i];
+    private _subtitleDownloadGuard() {
+        const sourceUrl = this._syncedData?.sourceUrl ?? window.location.href;
+        const requestId = this._syncedData?.requestId;
+        return () =>
+            subtitleSourceMatchesUrl(sourceUrl, window.location.href) &&
+            (requestId === undefined || requestId === this._syncedDataRequestId);
+    }
+
+    private async _syncTracks(
+        data: ConfirmedVideoDataSubtitleTrack[],
+        syncWithAsbplayerId?: string,
+        language?: string
+    ) {
+        const { episodeId, sourceUrl } = this._syncedData ?? {};
+        const isCurrent = this._subtitleDownloadGuard();
+
+        try {
+            const subtitles: SerializedSubtitleFile[] = [];
+            let realTrackLoaded = false;
+
+            for (const track of data) {
+                const { name, language, extension, url, localFile } = track;
                 const subtitleFiles = await this._subtitlesForUrl(
                     name,
                     language,
                     extension,
                     url,
                     localFile,
-                    sourceEpisodeId,
+                    episodeId,
                     sourceUrl
-                ).catch(async (error) => {
-                    if (!realTrackLoaded || error instanceof StaleSubtitleResponse) throw error;
+                ).catch((error) => {
+                    if (!isCurrent() || !realTrackLoaded || error instanceof StaleSubtitleResponse) throw error;
                     console.warn('[savi subtitle sync] optional subtitle track failed', (error as Error).message);
                     return undefined;
                 });
+
+                if (!isCurrent()) return false;
                 if (subtitleFiles === undefined) {
                     if (!realTrackLoaded) return false;
                     continue;
@@ -1221,43 +1197,34 @@ export default class VideoDataSyncController {
                 if (url !== '-' && subtitleFiles.length > 0) realTrackLoaded = true;
             }
 
-            if (
-                !subtitleSourceMatchesUrl(sourceUrl, window.location.href) ||
-                (sourceRequestId !== undefined && sourceRequestId !== this._syncedDataRequestId)
-            ) {
-                console.info(
-                    '[savi subtitle sync] page or request changed while picker subtitles were downloading; discarding them'
-                );
-                return false;
-            }
+            if (!isCurrent()) return false;
 
-            await this._syncSubtitles(
+            const loaded = await this._syncSubtitles(
                 subtitles,
                 data.some((track) => typeof track.url === 'object'),
                 syncWithAsbplayerId,
-                data.find((track) => track.language && track.language !== '-')?.language
+                language ?? data.find((track) => track.language && track.language !== '-')?.language,
+                isCurrent
             );
-            return true;
+            return loaded && isCurrent();
         } catch (error) {
-            if (error instanceof StaleSubtitleResponse) return false;
-            if (typeof (error as Error).message !== 'undefined') {
-                await this._reportError(`Data Sync failed: ${(error as Error).message}`);
+            if (!isCurrent() || error instanceof StaleSubtitleResponse) return false;
+            if (error instanceof Error) {
+                await this._reportError(`Data Sync failed: ${error.message}`);
             }
-
             return false;
         }
     }
 
-    private async _syncSubtitles(
+    private _syncSubtitles(
         serializedFiles: SerializedSubtitleFile[],
         flatten: boolean,
         syncWithAsbplayerId?: string,
-        language?: string
+        language?: string,
+        isCurrent?: () => boolean
     ) {
-        const files: File[] = await Promise.all(
-            serializedFiles.map(async (f) => new File([base64ToBlob(f.base64, 'text/plain')], f.name))
-        );
-        this._context.loadSubtitles(files, flatten, syncWithAsbplayerId, language);
+        const files = serializedFiles.map((f) => new File([base64ToBlob(f.base64, 'text/plain')], f.name));
+        return this._context.loadSubtitles(files, flatten, syncWithAsbplayerId, language, isCurrent);
     }
 
     private async _subtitlesForUrl(

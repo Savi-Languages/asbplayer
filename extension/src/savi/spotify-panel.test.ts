@@ -213,6 +213,7 @@ it('uses the daemon segment operation wire contract when recording starts and pa
     expect(sent.find((m) => m.command === 'savi-playback-state')).toEqual({
         command: 'savi-playback-state',
         episodeId: `spotify:episode:${id}`,
+        batchId: 1,
         ops: [{ op: 'segment-start', segment }, { op: 'segment-end' }],
     });
 });
@@ -228,7 +229,7 @@ afterEach(() => {
     jest.restoreAllMocks();
     document.body.replaceChildren();
 });
-it('does not offer saving for untimed imported text and clears it on a track change', async () => {
+it('bookmarks untimed imported text without enabling replay and clears it on a track change', async () => {
     const p = new SpotifyPanel({ send, settings: async () => ({ lang: 'ja', enabled: true, muted: false }) });
     p.start();
     await settle();
@@ -242,11 +243,26 @@ it('does not offer saving for untimed imported text and clears it on a track cha
     line.click();
     await settle();
     const save = Array.from(root.querySelectorAll('button')).find((b) => b.textContent === 'Save selected line')!;
-    expect(save.disabled).toBe(true);
-    expect(save.title).toMatch(/timed/i);
+    const replay = Array.from(root.querySelectorAll('button')).find((b) => b.textContent === 'Replay line')!;
+    expect(save.disabled).toBe(false);
+    jest.advanceTimersByTime(250);
+    expect(replay.disabled).toBe(true);
     save.click();
     await settle();
-    expect(sent.some((m) => m.command === 'savi-save-watch-interest')).toBe(false);
+    expect(sent.filter((m) => m.command === 'savi-save-watch-interest')).toEqual([
+        {
+            command: 'savi-save-watch-interest',
+            account: 'synthetic',
+            item: expect.objectContaining({
+                episodeId: 'spotify:track:1234567890123456789012',
+                kind: 'bookmark',
+                lineText: 'これはテストです',
+                textTiming: 'untimed',
+                lineStartMs: 0,
+                lineEndMs: 0,
+            }),
+        },
+    ]);
     const link = document.querySelector('a')!;
     link.href = '/episode/abcdefghijklmnopqrstuv';
     jest.advanceTimersByTime(250);
@@ -255,33 +271,44 @@ it('does not offer saving for untimed imported text and clears it on a track cha
     expect(textarea.value).toBe('');
     p.stop();
 });
-it('requires 1.5s paused continuous interest and rejects resume before the threshold', async () => {
-    const media = document.querySelector('audio')!;
-    const p = new SpotifyPanel({ send, settings: async () => ({ lang: 'ja', enabled: true, muted: false }) });
-    p.start();
-    await settle();
-    const root = document.querySelector('[data-savi-spotify]')!.shadowRoot!;
-    root.querySelector('textarea')!.value = '00:00:00.000 --> 00:01:00.000\n私のテスト';
-    Array.from(root.querySelectorAll('button'))
-        .find((b) => b.textContent === 'Use this text')!
-        .click();
-    root.querySelector<HTMLButtonElement>('.lines button')!.click();
-    await settle();
-    jest.advanceTimersByTime(1499);
-    await settle();
-    expect(sent.some((m) => m.command === 'savi-save-watch-interest')).toBe(false);
-    Object.defineProperty(media, 'paused', { value: false, writable: true });
-    jest.advanceTimersByTime(250);
-    await settle();
-    expect(sent.some((m) => m.command === 'savi-save-watch-interest')).toBe(false);
-    Object.defineProperty(media, 'paused', { value: true, writable: true });
-    jest.advanceTimersByTime(250);
-    root.querySelector<HTMLButtonElement>('.lines button')!.click();
-    jest.advanceTimersByTime(1500);
-    await settle();
-    expect(sent.filter((m) => m.command === 'savi-save-watch-interest')).toHaveLength(1);
-    p.stop();
-});
+it.each(['timed', 'untimed'])(
+    'requires 1.5s paused continuous interest for %s text and rejects an earlier resume',
+    async (timing) => {
+        const media = document.querySelector('audio')!;
+        const p = new SpotifyPanel({ send, settings: async () => ({ lang: 'ja', enabled: true, muted: false }) });
+        p.start();
+        await settle();
+        const root = document.querySelector('[data-savi-spotify]')!.shadowRoot!;
+        root.querySelector('textarea')!.value =
+            (timing === 'timed' ? '00:00:00.000 --> 00:01:00.000\n' : '') + '私のテスト';
+        Array.from(root.querySelectorAll('button'))
+            .find((b) => b.textContent === 'Use this text')!
+            .click();
+        root.querySelector<HTMLButtonElement>('.lines button')!.click();
+        await settle();
+        jest.advanceTimersByTime(1499);
+        await settle();
+        expect(sent.some((m) => m.command === 'savi-save-watch-interest')).toBe(false);
+        Object.defineProperty(media, 'paused', { value: false, writable: true });
+        jest.advanceTimersByTime(250);
+        await settle();
+        expect(sent.some((m) => m.command === 'savi-save-watch-interest')).toBe(false);
+        Object.defineProperty(media, 'paused', { value: true, writable: true });
+        jest.advanceTimersByTime(250);
+        root.querySelector<HTMLButtonElement>('.lines button')!.click();
+        jest.advanceTimersByTime(1500);
+        await settle();
+        const interests = sent.filter((m) => m.command === 'savi-save-watch-interest');
+        expect(interests).toHaveLength(1);
+        expect(interests[0].item).toMatchObject({
+            kind: 'hover',
+            textTiming: timing,
+            lineStartMs: 0,
+            lineEndMs: timing === 'timed' ? 60000 : 0,
+        });
+        p.stop();
+    }
+);
 
 it('automatically captures the playing episode from native timestamp groups without an API payload', async () => {
     const f = await autoFixture({ native: true });
@@ -446,3 +473,105 @@ it.each(['sessionGone', 'ownerAbsent', 'notOwner'])(
         f.p.stop();
     }
 );
+
+it.each(['playing', 'paused', 'different item'])(
+    'rebuilds stale Spotify boundaries from live playback when %s',
+    async (playback) => {
+        const f = await autoFixture();
+        f.play();
+        await f.advance(12);
+        const panel = f.p as any;
+        await panel.captureChain;
+        const initialBatch = sent.filter((m) => m.command === 'savi-playback-state').at(-1)!;
+        let resolveFirst!: (value: unknown) => void;
+        const sendBatch = jest
+            .fn()
+            .mockImplementationOnce(() => new Promise((resolve) => (resolveFirst = resolve)))
+            .mockResolvedValue({ ok: true });
+        panel.deps.send = sendBatch;
+        panel.enqueueOps([{ type: 'segment-end' }]);
+        await settle();
+        const oldSegment = { segmentId: 'outdated', mediaTimeMs: 250, rate: 1 };
+        panel.enqueueOps([{ type: 'segment-start', segment: oldSegment }]);
+        f.media.currentTime += 0.25;
+        if (playback === 'paused') Object.defineProperty(f.media, 'paused', { value: true });
+        if (playback === 'different item') document.querySelector('a')!.href = '/episode/abcdefghijklmnopqrstuv';
+        resolveFirst({ ok: false, staleSeq: true, sequenceResynced: true });
+        await panel.captureChain;
+
+        expect(sendBatch).toHaveBeenCalledTimes(2);
+        const [[stale], [recovery]] = sendBatch.mock.calls;
+        expect(stale.batchId).toBeGreaterThan(initialBatch.batchId);
+        expect(recovery).toMatchObject({
+            episodeId: stale.episodeId,
+            generation: stale.generation,
+            batchId: stale.batchId + 2,
+            sequenceRecovery: true,
+        });
+        if (playback === 'playing') {
+            expect(recovery.ops).toEqual([
+                { op: 'segment-end' },
+                {
+                    op: 'segment-start',
+                    segment: { segmentId: expect.any(String), mediaTimeMs: f.media.currentTime * 1000, rate: 1 },
+                },
+            ]);
+            expect(recovery.ops[1].segment.segmentId).not.toBe(initialBatch.ops.at(-1).segment.segmentId);
+        } else {
+            expect(recovery.ops).toEqual([{ op: 'segment-end' }]);
+        }
+        f.p.stop();
+    }
+);
+
+it('retires Spotify capture on terminal staleness without stopping another owner', async () => {
+    const f = await autoFixture();
+    f.play();
+    await f.advance(12);
+    const panel = f.p as any;
+    await panel.captureChain;
+    const originalSend = panel.deps.send;
+    panel.deps.send = async (message: any) => {
+        if (message.command !== 'savi-playback-state') return originalSend(message);
+        sent.push(message);
+        return { ok: false, staleSeq: true };
+    };
+    const oldEpisode = panel.captureId;
+    panel.enqueueOps([{ type: 'segment-end' }]);
+    await panel.finishCapture();
+    expect(f.p.isCapturing()).toBe(false);
+    expect(panel.deliberatelyStopped.has(oldEpisode)).toBe(true);
+    expect(f.root.textContent).toContain('Recording updates were rejected.');
+    expect(sent.some((m) => m.command === 'savi-stop-capture')).toBe(false);
+    await f.advance(12);
+    expect(sent.filter((m) => m.command === 'savi-start-capture')).toHaveLength(1);
+    f.p.stop();
+});
+
+it('ignores a stale reply for a retired Spotify owner', async () => {
+    const p = new SpotifyPanel({ send, settings: async () => ({ lang: 'ja', enabled: true, muted: false }) });
+    const panel = p as any;
+    let resolveFirst!: (value: unknown) => void;
+    const sendBatch = jest
+        .fn()
+        .mockImplementationOnce(() => new Promise((resolve) => (resolveFirst = resolve)))
+        .mockResolvedValue({ ok: true });
+    panel.deps.send = sendBatch;
+    const episodeId = `spotify:episode:${id}`;
+    panel.captureId = episodeId;
+    panel.captureGeneration = 'old';
+    panel.enqueueOps([{ type: 'segment-end' }]);
+    await settle();
+    panel.enqueueOps([{ type: 'segment-end' }]);
+    panel.releaseLocalCapture(false);
+    panel.captureId = episodeId;
+    panel.captureGeneration = 'new';
+    panel.enqueueOps([{ type: 'segment-end' }]);
+    resolveFirst({ ok: false, staleSeq: true, sequenceResynced: true });
+    await panel.captureChain;
+    expect(sendBatch.mock.calls.map(([batch]) => [batch.generation, batch.batchId])).toEqual([
+        ['old', 1],
+        ['new', 3],
+    ]);
+    expect(p.isCapturing()).toBe(true);
+});

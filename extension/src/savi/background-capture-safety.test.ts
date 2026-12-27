@@ -385,7 +385,10 @@ it('raises a fresh-profile cursor without replaying stale historical segment bou
     expect(result).toMatchObject({ ok: false, staleSeq: true, sequenceResynced: true });
     expect(postPlaybackState).toHaveBeenCalledTimes(1);
     expect(sequence).toBeGreaterThanOrEqual(800);
-    await handler._playbackState({ ...message, generation: stored.generation, ops: [] }, owner);
+    await handler._playbackState(
+        { ...message, generation: stored.generation, sequenceRecovery: true, ops: [{ op: 'segment-end' }] },
+        owner
+    );
     expect((postPlaybackState as jest.Mock).mock.calls[1][1].seq).toBeGreaterThan(800);
     expect(finishCapture).not.toHaveBeenCalled();
 });
@@ -393,7 +396,9 @@ it('retires a repeatedly stale owner without finishing another profile recording
     (postPlaybackState as jest.Mock).mockResolvedValue({ ok: false, staleSeq: true, lastSeq: 800 });
     await handler._playbackState({ ...message, ops: [] }, owner);
     (postPlaybackState as jest.Mock).mockResolvedValue({ ok: false, staleSeq: true, lastSeq: 1600 });
-    expect(await handler._playbackState({ ...message, ops: [] }, owner)).toMatchObject({
+    expect(
+        await handler._playbackState({ ...message, sequenceRecovery: true, ops: [{ op: 'segment-end' }] }, owner)
+    ).toMatchObject({
         staleSeq: true,
         sequenceResynced: false,
     });
@@ -463,4 +468,103 @@ it('resyncs a replayed batch when another profile advanced beyond its sequence',
     (postPlaybackState as jest.Mock).mockResolvedValue({ ok: false, staleSeq: true, lastSeq: 800 });
     expect(await handler._playbackState(batch, owner)).toMatchObject({ ok: false, sequenceResynced: true });
     expect(sequence).toBeGreaterThan(800);
+});
+
+it('keeps recording when a legacy daemon confirms Pause after a timed-out reply', async () => {
+    (postPlaybackState as jest.Mock)
+        .mockRejectedValueOnce(new Error('timeout after applying end'))
+        .mockResolvedValueOnce({ ok: false, staleSeq: true, openSegment: null });
+    expect(await handler._playbackState({ ...message, ops: [{ op: 'segment-end' }] }, owner)).toMatchObject({
+        ok: true,
+    });
+    expect((postPlaybackState as jest.Mock).mock.calls.map((call) => call[1].seq)).toEqual([1, 1]);
+    expect(stored).toBeDefined();
+    expect(finishCapture).not.toHaveBeenCalled();
+});
+
+it('does not acknowledge a legacy worker replay while the rejected Pause left a segment open', async () => {
+    const batch = { ...message, generation: stored.generation, batchId: 1, ops: [{ op: 'segment-end' }] };
+    (postPlaybackState as jest.Mock)
+        .mockRejectedValueOnce(new Error('worker transport lost'))
+        .mockRejectedValueOnce(new Error('worker transport lost'))
+        .mockResolvedValueOnce({ ok: false, staleSeq: true, openSegment: 'old' });
+    await handler._playbackState(batch, owner);
+    expect(await handler._playbackState(batch, owner)).toMatchObject({
+        ok: false,
+        staleSeq: true,
+        sequenceResynced: false,
+    });
+    expect(stored).toBeUndefined();
+    expect(finishCapture).not.toHaveBeenCalled();
+});
+
+it('gates queued seek boundaries and a lost resync reply until fresh playback is accepted', async () => {
+    let resolve!: (value: any) => void;
+    (postPlaybackState as jest.Mock).mockImplementationOnce(() => new Promise((r) => (resolve = r)));
+    const batch = { ...message, generation: stored.generation, batchId: 1, ops: [{ op: 'segment-end' }] };
+    const first = handler._playbackState(batch, owner);
+    while (!(postPlaybackState as jest.Mock).mock.calls.length) await Promise.resolve();
+    const seek = {
+        ...batch,
+        batchId: 2,
+        ops: [{ op: 'segment-start', segment: { segmentId: 's1', mediaTimeMs: 30_000, rate: 1 } }],
+    };
+    const queued = handler._playbackState(seek, owner);
+    resolve({ ok: false, staleSeq: true, lastSeq: 800 });
+    const resync = { ok: false, staleSeq: true, sequenceResynced: true };
+    expect(await first).toMatchObject(resync);
+    expect(await queued).toMatchObject(resync);
+    expect(await handler._playbackState(batch, owner)).toMatchObject(resync);
+    expect(postPlaybackState).toHaveBeenCalledTimes(1);
+
+    const fresh = {
+        ...seek,
+        batchId: 3,
+        sequenceRecovery: true,
+        ops: [
+            { op: 'segment-end' },
+            { op: 'segment-start', segment: { segmentId: 's2', mediaTimeMs: 45_000, rate: 1 } },
+        ],
+    };
+    expect(await handler._playbackState(fresh, owner)).toMatchObject({ ok: true });
+    expect(await handler._playbackState(seek, owner)).toMatchObject({ ok: true });
+    expect(postPlaybackState).toHaveBeenCalledTimes(2);
+    expect(postPlaybackState).toHaveBeenLastCalledWith(
+        expect.anything(),
+        expect.objectContaining({ seq: 801, ops: fresh.ops })
+    );
+    (postPlaybackState as jest.Mock).mockResolvedValueOnce({ ok: false, staleSeq: true, lastSeq: 801 });
+    expect(await handler._playbackState(fresh, owner)).toMatchObject({ ok: true });
+    expect(await handler._playbackState({ ...batch, batchId: 4 }, owner)).toMatchObject({ ok: true });
+    expect(postPlaybackState).toHaveBeenCalledTimes(4);
+    expect(stored.sequenceRecoveryPending).toBe(false);
+});
+
+it('keeps Spotify recovery pending while another tab is audible', async () => {
+    const episodeId = 'spotify:track:42';
+    stored = { ...stored, episodeId, captureId: episodeId };
+    const query = jest.fn().mockResolvedValue([{ id: 7 }, { id: 9 }]);
+    (globalThis as any).browser.tabs.query = query;
+    const batch = {
+        ...message,
+        episodeId,
+        generation: stored.generation,
+        batchId: 1,
+        ops: [{ op: 'segment-start', segment: { segmentId: 's0', mediaTimeMs: 10_000, rate: 1 } }],
+    };
+    (postPlaybackState as jest.Mock).mockResolvedValueOnce({ ok: false, staleSeq: true, lastSeq: 800 });
+    expect(await handler._playbackState(batch, owner)).toMatchObject({ sequenceResynced: true });
+    expect(postPlaybackState).toHaveBeenLastCalledWith(
+        expect.anything(),
+        expect.objectContaining({ ops: [{ op: 'segment-end' }] })
+    );
+    const fresh = { ...batch, batchId: 2, sequenceRecovery: true };
+    expect(await handler._playbackState(fresh, owner)).toMatchObject({ ok: false, audio: 'off' });
+    expect(postPlaybackState).toHaveBeenCalledTimes(1);
+    expect(stored.sequenceRecoveryPending).toBe(true);
+
+    query.mockResolvedValue([{ id: 7 }]);
+    expect(await handler._playbackState({ ...fresh, batchId: 3 }, owner)).toMatchObject({ ok: true });
+    expect(postPlaybackState).toHaveBeenCalledTimes(2);
+    expect(stored.sequenceRecoveryPending).toBe(false);
 });

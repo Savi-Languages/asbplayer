@@ -166,6 +166,7 @@ export class SaviCaptureController {
     private _captureEpisodeId?: string;
     private _captureGeneration?: string;
     private _nextPlaybackBatch = 0;
+    private _sequenceRecovery?: { batchId: number; result: Promise<SaviPlaybackStateResponse | undefined> };
     private _starting = false;
     private _notifiedUnsupportedRate?: number;
     /** Whether this session has already said its ops are being discarded. */
@@ -261,7 +262,10 @@ export class SaviCaptureController {
                         return;
                     }
                     if (this._active) this._deactivate();
-
+                    if (request.message.reason === 'ownership-transferred') {
+                        this._host.notify(request.message.errorMessage ?? 'Savi: recording moved to another tab.');
+                        return;
+                    }
                     this._notifyFinished(request.message);
                 }
             }
@@ -736,6 +740,7 @@ export class SaviCaptureController {
         this._active = false;
         this._captureEpisodeId = undefined;
         this._captureGeneration = undefined;
+        this._sequenceRecovery = undefined;
         this._segmenter = undefined;
         this._detachVideoListeners();
         this._recordButton.setState('idle');
@@ -933,16 +938,23 @@ export class SaviCaptureController {
      *  could not be delivered at all). */
     private async _deliverOps(
         ops: SaviSegmentOp[],
-        allowResync = true
+        sequenceRecovery?: true
     ): Promise<SaviPlaybackStateResponse | undefined> {
         const generation = this._captureGeneration;
+        const episodeId = this._captureEpisodeId;
+        const batchId = ++this._nextPlaybackBatch;
+        if (!sequenceRecovery && this._sequenceRecovery) {
+            await this._sequenceRecovery.result;
+            if (!this._active || generation !== this._captureGeneration) return undefined;
+        }
         const command: SaviCommand<SaviPlaybackStateMessage> = {
             sender: 'savi-video',
             message: {
                 command: 'savi-playback-state',
-                batchId: ++this._nextPlaybackBatch,
-                episodeId: this._captureEpisodeId,
-                generation: this._captureGeneration,
+                batchId,
+                ...(sequenceRecovery ? { sequenceRecovery } : {}),
+                episodeId,
+                generation,
                 ops,
             },
         };
@@ -958,7 +970,11 @@ export class SaviCaptureController {
             return undefined;
         }
         if (response?.staleSeq && this._active && generation === this._captureGeneration) {
-            if (response.sequenceResynced && allowResync) {
+            if (response.sequenceResynced && !sequenceRecovery) {
+                // Multiple queued batches can receive the same recovery
+                // request. The fresh sample covers every older batch.
+                if (this._sequenceRecovery && batchId < this._sequenceRecovery.batchId)
+                    return this._sequenceRecovery.result;
                 const video = this._host.video;
                 // A lost reply may describe already-applied boundaries. Close
                 // whatever is live, then use a NEW id at the current playhead.
@@ -968,7 +984,9 @@ export class SaviCaptureController {
                         : (this._segmenter?.recut(video.currentTime * 1000) ?? []);
                 const starts = this._opsFromOutputs(outputs).filter((op) => op.op === 'segment-start');
                 this._lastReassertMs = Date.now();
-                const recovered = await this._deliverOps([{ op: 'segment-end' }, ...starts], false);
+                const recovery = this._deliverOps([{ op: 'segment-end' }, ...starts], true);
+                this._sequenceRecovery = { batchId: this._nextPlaybackBatch, result: recovery };
+                const recovered = await recovery;
                 if (recovered?.ok && this._active && generation === this._captureGeneration)
                     this._host.notify('Savi: recording connection recovered. There may be a short gap.');
                 return recovered;

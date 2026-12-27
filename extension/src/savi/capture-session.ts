@@ -34,8 +34,10 @@ export interface CaptureSessionRecord {
     readonly stopRequested?: boolean;
     /** One cursor recovery per owner generation; repeated rejection is visible. */
     readonly sequenceResynced?: boolean;
+    /** Reject queued boundaries until the content sends its live playhead. */
+    readonly sequenceRecoveryPending?: boolean;
     /** Latest content batch: retries reuse its seq; older batches are superseded. */
-    readonly playbackBatch?: { readonly id: number; readonly seq: number; readonly resync?: boolean };
+    readonly playbackBatch?: { readonly id: number; readonly seq: number };
     readonly audio: SaviCaptureAudio;
 }
 
@@ -130,7 +132,8 @@ export const expireCaptureSession = (expected: CaptureSessionRecord): Promise<{ 
 /** Allocate only for the current owner, atomically with respect to clears. */
 export const nextPlaybackSeq = (
     owns: (session: CaptureSessionRecord) => boolean = () => true,
-    batchId?: number
+    batchId?: number,
+    sequenceRecovery = false
 ): Promise<
     | { session: CaptureSessionRecord; seq: number; replayed?: boolean; superseded?: boolean; resync?: boolean }
     | undefined
@@ -138,6 +141,9 @@ export const nextPlaybackSeq = (
     mutate(async () => {
         const session = await getCaptureSession();
         if (session === undefined || !owns(session)) return undefined;
+        if (session.sequenceRecoveryPending && !sequenceRecovery) {
+            return { session, seq: session.seq, resync: true };
+        }
         const batch = session.generation && Number.isSafeInteger(batchId) && batchId! > 0 ? batchId : undefined;
         if (batch !== undefined && session.playbackBatch && batch <= session.playbackBatch.id) {
             return {
@@ -145,8 +151,10 @@ export const nextPlaybackSeq = (
                 seq: session.playbackBatch.seq,
                 replayed: true,
                 superseded: batch < session.playbackBatch.id,
-                resync: session.playbackBatch.resync,
             };
+        }
+        if (sequenceRecovery && !session.sequenceRecoveryPending) {
+            return { session, seq: session.seq, superseded: true };
         }
         const cursor = await sequenceCursor(session.seq);
         const seq = cursor.next + 1;
@@ -214,8 +222,29 @@ export const resyncPlaybackSequence = (
                 ...current,
                 seq: cursor.next,
                 sequenceResynced: true,
-                ...(current.playbackBatch ? { playbackBatch: { ...current.playbackBatch, resync: true } } : {}),
+                sequenceRecoveryPending: true,
             },
         });
         return 'resynced';
+    });
+
+/** Release the boundary gate only after the daemon accepts the recovery batch. */
+export const completePlaybackSequenceRecovery = (expected: CaptureSessionRecord, seq: number): Promise<boolean> =>
+    mutate(async () => {
+        const current = await getCaptureSession();
+        if (
+            !current ||
+            current.stopRequested ||
+            current.generation !== expected.generation ||
+            current.captureId !== expected.captureId ||
+            current.tabId !== expected.tabId ||
+            current.documentId !== expected.documentId ||
+            current.frameId !== expected.frameId ||
+            current.seq !== seq
+        )
+            return false;
+        if (current.sequenceRecoveryPending) {
+            await browser.storage.session.set({ [KEY]: { ...current, sequenceRecoveryPending: false } });
+        }
+        return true;
     });

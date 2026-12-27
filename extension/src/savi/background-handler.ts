@@ -75,6 +75,7 @@ import {
     clearCaptureSession,
     getCaptureSession,
     getCaptureRetirement,
+    completePlaybackSequenceRecovery,
     expireCaptureSession,
     markCaptureStopRequested,
     nextPlaybackSeq,
@@ -1110,17 +1111,21 @@ export default class SaviCommandHandler implements CommandHandler {
         const tabId = sender.tab?.id;
         const run = this._playbackChain.then(async (): Promise<SaviPlaybackStateResponse> => {
             let ownerPresent = false;
-            const allocated = await nextPlaybackSeq((session) => {
-                ownerPresent = true;
-                return (
-                    !session.stopRequested &&
-                    (tabId === undefined || session.tabId === tabId) &&
-                    (message.episodeId === undefined || session.episodeId === message.episodeId) &&
-                    (message.generation === undefined || session.generation === message.generation) &&
-                    (session.documentId === undefined || session.documentId === sender.documentId) &&
-                    (session.frameId === undefined || session.frameId === sender.frameId)
-                );
-            }, message.batchId);
+            const allocated = await nextPlaybackSeq(
+                (session) => {
+                    ownerPresent = true;
+                    return (
+                        !session.stopRequested &&
+                        (tabId === undefined || session.tabId === tabId) &&
+                        (message.episodeId === undefined || session.episodeId === message.episodeId) &&
+                        (message.generation === undefined || session.generation === message.generation) &&
+                        (session.documentId === undefined || session.documentId === sender.documentId) &&
+                        (session.frameId === undefined || session.frameId === sender.frameId)
+                    );
+                },
+                message.batchId,
+                message.sequenceRecovery
+            );
             if (!allocated)
                 return ownerPresent ? { ok: false, notOwner: true } : this._absentCaptureResponse(message, sender);
 
@@ -1133,19 +1138,27 @@ export default class SaviCommandHandler implements CommandHandler {
             }
 
             const { session, seq } = allocated;
-            if (session.episodeId.startsWith('spotify:')) {
-                const audible = await browser.tabs.query({ audible: true });
-                if (audible.some((tab) => tab.id !== tabId)) {
-                    await postPlaybackState(config, {
-                        captureId: session.captureId,
-                        seq,
-                        ops: [{ op: 'segment-end' }],
-                    });
-                    return { ok: false, audio: 'off' };
-                }
-            }
-            const post = () => postPlaybackState(config, { captureId: session.captureId, seq, ops: message.ops });
+            const otherTabAudible =
+                session.episodeId.startsWith('spotify:') &&
+                (await browser.tabs.query({ audible: true })).some((tab) => tab.id !== tabId);
+            // Preserve the recovery batch's identity. If Spotify cannot safely
+            // start, wait for a fresh sample instead of posting different ops
+            // with the same sequence and then acknowledging a replay.
+            if (otherTabAudible && message.sequenceRecovery) return { ok: false, audio: 'off' };
+            const ops = otherTabAudible ? [{ op: 'segment-end' } as const] : message.ops;
+            const post = () => postPlaybackState(config, { captureId: session.captureId, seq, ops });
 
+            const accepted = async (result: Awaited<ReturnType<typeof post>>): Promise<SaviPlaybackStateResponse> => {
+                if (otherTabAudible) return { ok: false, audio: 'off' };
+                if (message.sequenceRecovery && !(await completePlaybackSequenceRecovery(session, seq)))
+                    return { ok: false, notOwner: true };
+                return {
+                    ok: true,
+                    audio: result.audio,
+                    audioRequested: result.audioRequested,
+                    openSegment: result.openSegment,
+                };
+            };
             const handle = async (
                 result: Awaited<ReturnType<typeof post>>,
                 retried: boolean
@@ -1187,11 +1200,14 @@ export default class SaviCommandHandler implements CommandHandler {
                 if (result.staleSeq) {
                     // Repeating this exact HTTP batch after a lost reply must
                     // not replay an end/start pair at a new sequence number.
-                    if (
-                        (retried && result.lastSeq === seq) ||
-                        (allocated.replayed && (result.lastSeq === undefined || result.lastSeq === seq))
-                    ) {
-                        return { ok: true, audio: result.audio, openSegment: result.openSegment };
+                    const lastOp = ops.at(-1);
+                    // Legacy replies have no cursor. On a retry, a reported
+                    // open segment can still confirm the requested end state.
+                    const desiredOpen = lastOp?.op === 'segment-start' ? lastOp.segment.segmentId : null;
+                    const legacyStateMatches =
+                        result.lastSeq === undefined && lastOp !== undefined && result.openSegment === desiredOpen;
+                    if ((retried || allocated.replayed) && (result.lastSeq === seq || legacyStateMatches)) {
+                        return accepted(result);
                     }
                     const recovery = await resyncPlaybackSequence(session, result.lastSeq);
                     if (recovery === 'not-owner') return { ok: false, notOwner: true };
@@ -1201,8 +1217,9 @@ export default class SaviCommandHandler implements CommandHandler {
                     // capture. Its files/tap must survive our local retirement.
                     return { ok: false, staleSeq: true, sequenceResynced: recovery === 'resynced' };
                 }
+                if (result.ok) return accepted(result);
                 return {
-                    ok: result.ok,
+                    ok: false,
                     audio: result.audio,
                     audioRequested: result.audioRequested,
                     openSegment: result.openSegment,

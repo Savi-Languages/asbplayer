@@ -307,17 +307,43 @@ describe('SaviControlsClearance — the subtitles rest above the control strip a
     });
 
     it('is a no-op on a site it does not know', async () => {
-        start('example.com');
+        offset = 120;
+        const controller = start('example.com');
         await tick(2);
+        controller.stop();
+        expect(offset).toBe(120);
         expect(applied).toEqual([]);
-        expect(clearance!.effectiveOffsetPx()).toBe(75);
+        expect(controller.effectiveOffsetPx()).toBe(75);
     });
 
-    it('answers with the bare setting once stopped', async () => {
-        const c = start();
+    it('restores the current configured offset when stopped', async () => {
+        const controller = start();
         await tick();
-        c.stop();
-        expect(c.effectiveOffsetPx()).toBe(75);
+        controller.baseOffsetPx = 95;
+        expect(offset).toBe(170);
+
+        controller.stop();
+
+        expect(offset).toBe(95);
+        expect(controller.effectiveOffsetPx()).toBe(95);
+        await tick(2);
+        expect(applied).toEqual([170, 95]);
+        expect(saved).toEqual([]);
+    });
+
+    it('does not relift the overlay when stored measurements arrive after stopping', async () => {
+        let resolveLoad!: (measured: MeasuredLifts) => void;
+        load = () =>
+            new Promise((resolve) => {
+                resolveLoad = resolve;
+            });
+        const controller = start();
+
+        controller.stop();
+        resolveLoad({ '1000': 210 });
+        await tick(2);
+
+        expect(applied).toEqual([170, 75]);
     });
 });
 

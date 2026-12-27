@@ -1,3 +1,4 @@
+import * as context from './capture-context';
 import { Segmenter } from './segmenter';
 import { SaviCaptureController } from './capture-controller';
 
@@ -13,13 +14,14 @@ it('deactivates the matching video controller on handoff without an idle restart
             },
         },
     };
+    const notify = jest.fn();
     const controller = new SaviCaptureController({
         video: document.createElement('video'),
         settings: {} as any,
         videoSrc: () => 'blob:old',
         currentSubtitles: () => [],
         subtitleFileName: () => '',
-        notify: jest.fn(),
+        notify,
         replay: jest.fn().mockResolvedValue(undefined),
     });
     const start = jest.spyOn(controller, 'start').mockResolvedValue(undefined);
@@ -35,6 +37,8 @@ it('deactivates the matching video controller on handoff without an idle restart
                         src,
                         ok: false,
                         expired: false,
+                        reason: 'ownership-transferred',
+                        errorMessage: 'Moved to another tab.',
                     },
                 },
                 {},
@@ -45,6 +49,7 @@ it('deactivates the matching video controller on handoff without an idle restart
         ended('blob:old');
         expect(controller.active).toBe(false);
         expect(start).not.toHaveBeenCalled();
+        expect(notify).toHaveBeenCalledWith('Moved to another tab.');
     } finally {
         controller.unbind();
         delete (globalThis as any).browser;
@@ -265,6 +270,7 @@ it('recovers a stale cursor with fresh boundaries at the current playhead', asyn
             .mockResolvedValueOnce({ ok: true, audio: 'recording' });
         await f.c._deliverOps([{ op: 'segment-start', segment: { segmentId: 's0', mediaTimeMs: 100_000, rate: 1 } }]);
         expect(f.send).toHaveBeenCalledTimes(2);
+        expect(f.send.mock.calls[1][0].message.sequenceRecovery).toBe(true);
         expect(f.send.mock.calls[1][0].message.ops).toEqual([
             { op: 'segment-end' },
             { op: 'segment-start', segment: { segmentId: 's1', mediaTimeMs: 120_000, rate: 1 } },
@@ -329,5 +335,73 @@ it('keeps a content batch id stable across a lost sendMessage reply', async () =
         expect(calls[1][0]).toEqual(calls[0][0]);
     } finally {
         f.controller.unbind();
+    }
+});
+
+it('coalesces stale replies from queued boundaries into one recovery at the live playhead', async () => {
+    const f = recoveryFixture();
+    try {
+        const video = f.c._host.video;
+        Object.defineProperty(video, 'paused', { value: false, configurable: true });
+        video.currentTime = 120;
+        f.c._segmenter = new Segmenter();
+        f.c._segmenter.begin(100_000, 1, false);
+        let resolveFirst!: (value: any) => void;
+        let resolveQueued!: (value: any) => void;
+        let resolveRecovery!: (value: any) => void;
+        f.send
+            .mockImplementationOnce(() => new Promise((r) => (resolveFirst = r)))
+            .mockImplementationOnce(() => new Promise((r) => (resolveQueued = r)))
+            .mockImplementationOnce(() => new Promise((r) => (resolveRecovery = r)))
+            .mockResolvedValue({ ok: true });
+        const first = f.c._deliverOps([{ op: 'segment-end' }]);
+        const queued = f.c._deliverOps([{ op: 'segment-end' }]);
+        const stale = { ok: false, staleSeq: true, sequenceResynced: true };
+        resolveFirst(stale);
+        while (!resolveRecovery) await Promise.resolve();
+        resolveQueued(stale);
+        const pause = f.c._deliverOps([{ op: 'segment-end' }]);
+        expect(f.send).toHaveBeenCalledTimes(3);
+        resolveRecovery({ ok: true });
+        await Promise.all([first, queued, pause]);
+        const sent = f.send.mock.calls.map(([command]) => command.message);
+        expect(sent[2]).toMatchObject({
+            batchId: 3,
+            sequenceRecovery: true,
+            ops: [
+                { op: 'segment-end' },
+                { op: 'segment-start', segment: { segmentId: 's1', mediaTimeMs: 120_000, rate: 1 } },
+            ],
+        });
+        expect(sent[3]).toMatchObject({ batchId: 4, ops: [{ op: 'segment-end' }] });
+        expect(sent.filter((sentMessage) => sentMessage.sequenceRecovery)).toHaveLength(1);
+        expect(f.controller.active).toBe(true);
+    } finally {
+        f.controller.unbind();
+    }
+});
+
+it('notifies a manual YouTube embed recording when idle recovery cannot restart it', () => {
+    const gate = jest.spyOn(context, 'allowsAutomaticCapture').mockReturnValue(false);
+    const notify = jest.fn();
+    const controller = new SaviCaptureController({
+        video: document.createElement('video'),
+        settings: {} as any,
+        videoSrc: () => 'blob:manual-embed',
+        currentSubtitles: () => [],
+        subtitleFileName: () => '',
+        notify,
+        replay: jest.fn(),
+    });
+    const start = jest.spyOn(controller, 'start').mockResolvedValue(undefined);
+    jest.spyOn(controller as any, '_pageMetadata').mockReturnValue({ episodeId: 'youtube:manual' });
+    (controller as any)._active = true;
+    try {
+        (controller as any)._recoverExpiredCapture();
+        expect(notify).toHaveBeenCalledWith(expect.stringMatching(/expired.*Record/i));
+        expect(controller.active).toBe(false);
+        expect(start).not.toHaveBeenCalled();
+    } finally {
+        gate.mockRestore();
     }
 });

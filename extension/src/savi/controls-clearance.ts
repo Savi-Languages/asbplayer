@@ -218,14 +218,18 @@ export class SaviControlsClearance {
     }
 
     stop(): void {
-        if (this._timer !== undefined) {
-            clearInterval(this._timer);
-            this._timer = undefined;
+        if (this._timer === undefined) {
+            return;
         }
+        clearInterval(this._timer);
+        this._timer = undefined;
         ++this._loadCycle;
         this._storeLoaded = false;
         this._learnedWhileLoading = false;
         this._lastReading = undefined;
+        if (this._sources.currentOffset() !== this.baseOffsetPx) {
+            this._sources.applyOffset(this.baseOffsetPx);
+        }
     }
 
     /** The offset the subtitles should rest at for the player as it is laid out

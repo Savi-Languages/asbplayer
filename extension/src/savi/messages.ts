@@ -81,6 +81,8 @@ export interface SaviPlaybackStateMessage {
     readonly command: 'savi-playback-state';
     /** Monotonic within generation, unchanged across sendMessage retries. */
     readonly batchId?: number;
+    /** Fresh boundaries sampled after the daemon reported a stale sequence. */
+    readonly sequenceRecovery?: true;
     readonly generation?: string;
     readonly episodeId?: string;
     readonly ops: SaviSegmentOp[];

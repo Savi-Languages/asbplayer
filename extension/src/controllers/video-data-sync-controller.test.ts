@@ -84,7 +84,7 @@ describe('VideoDataSyncController savi auto-load (SV-8)', () => {
         sendMessage.mock.calls.find((c) => c[0]?.message?.command === 'savi-opensubtitles-fetch');
 
     beforeEach(() => {
-        loadSubtitles = jest.fn();
+        loadSubtitles = jest.fn().mockResolvedValue(true);
         getSingle = jest.fn().mockResolvedValue(true); // saviAutoLoadSubtitles
         settingsSet = jest.fn().mockResolvedValue(undefined);
         roamingResponse = { targetLanguage: 'es', nativeLanguage: '', openSubtitlesApiKey: '' };
@@ -606,6 +606,104 @@ describe('VideoDataSyncController savi auto-load (SV-8)', () => {
                 expect(loadSubtitles).not.toHaveBeenCalled();
             }
         );
+
+        it.each(['_syncData', '_syncDataArray'])(
+            'suppresses a fetch error from a superseded %s request',
+            async (method) => {
+                controller._reportError = jest.fn();
+                controller._syncedDataRequestId = 'old';
+                controller._syncedData = { requestId: 'old', sourceUrl: window.location.href, basename: 'Old' };
+                (globalThis.fetch as jest.Mock).mockImplementation(async () => {
+                    controller._syncedDataRequestId = 'new';
+                    throw new Error('Network request failed');
+                });
+
+                expect(await controller[method]([{ ...track('1', 'es', 'Spanish'), name: 'Spanish' }])).toBe(false);
+                expect(loadSubtitles).not.toHaveBeenCalled();
+                expect(controller._reportError).not.toHaveBeenCalled();
+            }
+        );
+
+        it.each(['_syncData', '_syncDataArray'])(
+            'suppresses a response body error after navigation during %s',
+            async (method) => {
+                const originalUrl = window.location.href;
+                controller._reportError = jest.fn();
+                controller._syncedData = { sourceUrl: originalUrl, basename: 'Old' };
+                (globalThis.fetch as jest.Mock).mockResolvedValue({
+                    ok: true,
+                    arrayBuffer: async () => {
+                        window.history.replaceState({}, '', '/watch/222');
+                        throw new Error('Response body failed');
+                    },
+                });
+
+                try {
+                    expect(await controller[method]([{ ...track('1', 'es', 'Spanish'), name: 'Spanish' }])).toBe(false);
+                    expect(loadSubtitles).not.toHaveBeenCalled();
+                    expect(controller._reportError).not.toHaveBeenCalled();
+                } finally {
+                    window.history.replaceState({}, '', originalUrl);
+                }
+            }
+        );
+
+        it.each(['_syncData', '_syncDataArray'])(
+            'stops before requesting an optional track after a superseded %s download',
+            async (method) => {
+                controller._syncedDataRequestId = 'old';
+                controller._syncedData = { requestId: 'old', sourceUrl: window.location.href, basename: 'Old' };
+                (globalThis.fetch as jest.Mock).mockImplementationOnce(async () => {
+                    controller._syncedDataRequestId = 'new';
+                    return { ok: true, arrayBuffer: async () => new ArrayBuffer(0) };
+                });
+
+                expect(
+                    await controller[method]([
+                        { ...track('1', 'es', 'Spanish'), name: 'Spanish' },
+                        { ...track('2', 'en', 'English'), name: 'English' },
+                    ])
+                ).toBe(false);
+                expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+                expect(loadSubtitles).not.toHaveBeenCalled();
+            }
+        );
+
+        it.each([true, false])('remembers picker choices only after a current load (current: %s)', async (current) => {
+            controller._hideAndResume = jest.fn();
+            controller._syncedDataRequestId = 'old';
+            controller._syncedData = { requestId: 'old', sourceUrl: window.location.href, basename: 'Old' };
+            loadSubtitles.mockImplementation(async (_files, _flatten, _id, _language, isCurrent: () => boolean) => {
+                expect(settingsSet).not.toHaveBeenCalled();
+                if (!current) controller._syncedDataRequestId = 'new';
+                return isCurrent();
+            });
+            const onMessage = jest.fn();
+            const frame = {
+                ...fakeFrame,
+                bind: jest.fn().mockResolvedValue(true),
+                client: jest.fn().mockResolvedValue({ onMessage }),
+                show: jest.fn(),
+            };
+            controller._frame = frame;
+            await controller._client();
+
+            await onMessage.mock.calls[0][0]({
+                command: 'confirm',
+                shouldRememberTrackChoices: true,
+                data: [{ ...track('1', 'es', 'Spanish'), name: 'Spanish' }],
+            });
+
+            if (current) {
+                expect(settingsSet).toHaveBeenCalledWith({
+                    streamingLastLanguagesSynced: { [window.location.hostname]: ['es'] },
+                });
+                expect(controller._hideAndResume).toHaveBeenCalledTimes(1);
+            } else {
+                expect(settingsSet).not.toHaveBeenCalled();
+                expect(controller._hideAndResume).not.toHaveBeenCalled();
+            }
+        });
 
         it('correlates overlapping lazy responses and accepts a player id unlike the URL', async () => {
             controller._syncedData = {

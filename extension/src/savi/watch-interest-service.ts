@@ -100,17 +100,23 @@ export async function queueWatchInterest(url: string, account: string, item: any
         (await storedAccount())?.userId !== account
     )
         return { ok: false };
+    const untimed = item?.textTiming === 'untimed';
     if (
         !['hover', 'bookmark'].includes(item?.kind) ||
-        (item.kind === 'hover' && item.dwellMs < 1500) ||
+        (item.kind === 'hover' && (!Number.isSafeInteger(item.dwellMs) || item.dwellMs < 1500)) ||
         typeof item.lineText !== 'string' ||
         item.lineText.length > 16000 ||
         !Number.isSafeInteger(item.lineStartMs) ||
         !Number.isSafeInteger(item.lineEndMs) ||
-        item.textTiming === 'untimed' ||
-        item.lineStartMs < 0 ||
-        item.lineEndMs <= item.lineStartMs ||
-        item.lineEndMs - item.lineStartMs > 120000 ||
+        (untimed
+            ? item.lineStartMs !== 0 ||
+              item.lineEndMs !== 0 ||
+              item.screenshotDataUrl !== undefined ||
+              !item.lineText.trim() ||
+              (item.focus !== undefined && typeof item.focus !== 'string')
+            : item.lineStartMs < 0 ||
+              item.lineEndMs <= item.lineStartMs ||
+              item.lineEndMs - item.lineStartMs > 120000) ||
         (item.textTiming !== undefined && !['timed', 'untimed'].includes(item.textTiming)) ||
         typeof item.episodeId !== 'string' ||
         typeof item.lang !== 'string' ||
@@ -130,7 +136,7 @@ export async function queueWatchInterest(url: string, account: string, item: any
             item.episodeId,
             item.lineStartMs,
             item.kind,
-            ...(item.textTiming === 'untimed' ? [item.lineText.trim()] : []),
+            ...(untimed ? [item.lineText.trim(), item.focus?.trim() ?? ''] : []),
         ]);
     if (!(await browser.storage.local.get(key))[key])
         await browser.storage.local.set({ [key]: { base, account, item } });
