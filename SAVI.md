@@ -175,7 +175,9 @@ once. Neither credential is stored in the mining queue. A missing or changed
 session leaves the item queued for its owner.
 
 Configure the daemon's exact loopback address and port or its HTTPS URL for
-mining. These requests do not follow redirects or try other ports. The daemon
+mining. Saves can reuse an alternate loopback port after a successful daemon
+request with the same settings and signed-in session. A health probe alone is
+insufficient. Saves never probe ports or follow redirects. The daemon
 does not forward the credentials to the cloud. Install the matching daemon
 from [Savi #74](https://github.com/Savi-Languages/savi/pull/74), version
 0.86.16, before rolling out the extension.

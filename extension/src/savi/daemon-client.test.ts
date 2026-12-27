@@ -144,6 +144,41 @@ describe('the credential split on the wire', () => {
         expect(global.fetch).toHaveBeenCalledTimes(1);
     });
 
+    it('reuses the working loopback port only for the same connection and session', async () => {
+        const reply = { ok: true, json: async () => ({ ok: true }) };
+        const mock = jest.fn().mockRejectedValueOnce(new TypeError('busy')).mockResolvedValue(reply);
+        global.fetch = mock;
+        await postPlaybackState(local, { captureId: 'c', seq: 1, ops: [] });
+        expect(mock.mock.calls[2][0]).toBe('http://127.0.0.1:4350/v2/capture/playback-state');
+        await mineHeardTarget({ ...local }, mine);
+        expect(mock.mock.calls[3][0]).toBe('http://127.0.0.1:4350/v2/targets/mine');
+        expect(mock.mock.calls[3][1]).toMatchObject({ redirect: 'error', credentials: 'omit' });
+        mock.mockRejectedValueOnce(new TypeError('moved'));
+        await expect(mineHeardTarget(local, mine)).rejects.toThrow('moved');
+        await mineHeardTarget(local, mine);
+        expect(mock.mock.calls.at(-1)?.[0]).toBe(local.baseUrl + '/v2/targets/mine');
+        mock.mockRejectedValueOnce(new TypeError('busy'));
+        await postPlaybackState(local, { captureId: 'c', seq: 2, ops: [] });
+        for (const change of [{ token: 'new-lan' }, { accountJwt: 'other' }, { baseUrl: 'https://desktop.local' }]) {
+            const config = { ...local, ...change };
+            await mineHeardTarget(config, mine);
+            expect(mock.mock.calls.at(-1)?.[0]).toBe(config.baseUrl + '/v2/targets/mine');
+        }
+    });
+
+    it('does not trust a health response when the actual request fails', async () => {
+        const mock = jest
+            .fn()
+            .mockRejectedValueOnce(new TypeError('busy'))
+            .mockResolvedValueOnce({ ok: true })
+            .mockRejectedValueOnce(new TypeError('offline'))
+            .mockResolvedValue({ ok: true, json: async () => ({ ok: true }) });
+        global.fetch = mock;
+        await expect(postPlaybackState(local, { captureId: 'c', seq: 2, ops: [] })).rejects.toThrow();
+        await mineHeardTarget(local, mine);
+        expect(mock.mock.calls.at(-1)?.[0]).toBe(local.baseUrl + '/v2/targets/mine');
+    });
+
     it('supports an explicitly configured HTTPS daemon', async () => {
         global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: true }) }) as any;
         await mineHeardTarget({ ...local, baseUrl: 'https://desktop.local:4030/' }, mine);
